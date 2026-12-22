@@ -21,11 +21,16 @@ public sealed partial class FolderCatalog
     /// <summary>Include the destination when active folders share a name, even across different sources.</summary>
     public string DisplayName(BackupProfile profile)
     {
-        static string Name(BackupProfile p) => Path.GetFileName(Path.TrimEndingDirectorySeparator(p.SourceDirectory));
-        var name = Name(profile);
-        if (name.Length == 0) name = profile.SourceDirectory;
-        return active.Any(p => p.Id != profile.Id && Same(Name(p), name))
+        var name = FolderName(profile);
+        return active.Any(p => p.Id != profile.Id && Same(FolderName(p), name))
             ? L.F($"{name} → {profile.BackupDirectory}") : name;
+    }
+
+    /// <summary>The folder's own name, for places that show the destination next to it.</summary>
+    public static string FolderName(BackupProfile profile)
+    {
+        var name = Path.GetFileName(Path.TrimEndingDirectorySeparator(profile.SourceDirectory));
+        return name.Length == 0 ? profile.SourceDirectory : name;
     }
 
     private void ValidatePair(BackupProfile profile, BackupProfile? replacing = null)

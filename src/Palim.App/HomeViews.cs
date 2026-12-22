@@ -208,7 +208,7 @@ internal static class HomeViews
         target.TextWrapping = TextWrapping.NoWrap;
         ToolTipService.SetToolTip(target, $"{session.Profile.SourceDirectory}\n→ {session.Profile.BackupDirectory}");
         var card = Ui.Card(Ui.Columns(14, (mark, -1),
-            (Ui.Stack(2, Ui.Text(session.Name, "BodyStrongTextBlockStyle"), detail, target), 0),
+            (Ui.Stack(2, Ui.Text(session.FolderName, "BodyStrongTextBlockStyle"), detail, target), 0),
             (Ui.Row(8, main, Menu(window, session)), -1)));
         return (card, () => { mark.Show(session.Health); detail.Text = Ui.Describe(session); updateMain(); });
     }
@@ -245,7 +245,7 @@ internal static class HomeViews
             var state = Ui.Text("", "Sub");
             var (main, updateMain) = MainAction(window, session);
             var target = Ui.PathText(session.Profile.BackupDirectory);
-            var row = Ui.Columns(12, (status, -1), (Ui.Text(session.Name, "BodyStrongTextBlockStyle"), 110),
+            var row = Ui.Columns(12, (status, -1), (Ui.Text(session.FolderName, "BodyStrongTextBlockStyle"), 110),
                 (Ui.Stack(2, target, state), 0), (Ui.Row(8, main, Menu(window, session)), -1));
             list.Items.Add(new ListViewItem { Content = row, Tag = session, HorizontalContentAlignment = HorizontalAlignment.Stretch, Padding = new Thickness(12, 8, 12, 8) });
             rows.Add(() => { status.Show(session.Health); state.Text = Ui.Describe(session); updateMain(); });
@@ -290,7 +290,11 @@ internal static class HomeViews
             var status = new StatusMark(18);
             var state = Ui.Text("", "Sub");
             var (main, updateMain) = MainAction(window, session);
-            var header = Ui.Columns(12, (status, -1), (Ui.Text(session.Name, "BodyStrongTextBlockStyle"), -1), (state, 0));
+            // Folders that share a name are told apart by their destination, also while closed.
+            var name = Ui.Text(session.FolderName, "BodyStrongTextBlockStyle");
+            var header = session.Name == session.FolderName
+                ? Ui.Columns(12, (status, -1), (name, -1), (state, 0))
+                : Ui.Columns(12, (status, -1), (Ui.Stack(2, name, Ui.PathText(session.Profile.BackupDirectory)), 0), (state, -1));
             var body = Ui.Stack(8, Ui.Text($"{session.Profile.SourceDirectory} → {Ui.ShortPath(session.Profile.BackupDirectory)}", "Sub"), Ui.Row(8, main, Menu(window, session)));
             body.Margin = new Thickness(0, 8, 0, 0); // Keeps the opened text clear of the header.
             panel.Children.Add(new Expander

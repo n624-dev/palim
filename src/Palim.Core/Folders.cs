@@ -173,6 +173,7 @@ public sealed partial class FolderSession : IAsyncDisposable
     public CopyProgress? Progress => progress;
     public bool IsRunning => worker?.IsRunning == true;
     public string Name => catalog.DisplayName(Profile);
+    public string FolderName => FolderCatalog.FolderName(Profile);
     public event Action? Changed;
     public event Action<string>? Message;
 
