@@ -118,6 +118,9 @@ public sealed class FolderSession : IAsyncDisposable
     public string? LoadError { get; private set; }
     public BackupEngine Engine => engine ?? throw new SafetyException(LoadError ?? L.T("このフォルダーは開けません。"));
     public BackupStatus? Status => engine?.Status;
+    public IReadOnlyList<PendingFile> PendingFiles => Status?.PendingFiles ?? [];
+    public int PendingCount => PendingFiles.Count;
+    public DateTimeOffset? LastSuccessfulScanUtc => Status?.LastSuccessfulScanUtc;
     public CopyProgress? Progress => progress;
     public bool IsRunning => worker?.IsRunning == true;
     public string Name => Path.GetFileName(Profile.SourceDirectory) is { Length: > 0 } name ? name : Profile.SourceDirectory;
@@ -159,13 +162,15 @@ public sealed class FolderSession : IAsyncDisposable
             if (status.Mode == BackupMode.NeedsReview || worker!.LastError != null) return FolderHealth.NeedsAttention;
             if (status.Mode == BackupMode.Restoring) return FolderHealth.Restoring;
             if (!worker.IsRunning) return FolderHealth.Paused;
+            if (status.PendingCount > 0) return FolderHealth.NeedsAttention;
             // Not "up to date" until the first comparison since starting has finished.
             return worker.HasSynced ? FolderHealth.UpToDate : FolderHealth.Copying;
         }
     }
 
     public string? Problem => LoadError ?? (engine?.Status.Mode == BackupMode.NeedsReview
-        ? L.T("コピー先がほかで変更されたため、上書きを止めています。") : worker?.LastError);
+        ? L.T("コピー先がほかで変更されたため、上書きを止めています。")
+        : worker?.LastError ?? (PendingCount > 0 ? L.F($"{PendingCount} 件のファイルのコピーを保留しています。") : null));
 
     public async Task InitializeAndStartAsync()
     {

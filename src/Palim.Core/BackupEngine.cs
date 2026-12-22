@@ -12,6 +12,9 @@ public sealed class BackupEngine : IDisposable
     private BackupStatus status = new(false, BackupMode.Stopped, 0, 0, null, null);
     public BackupProfile Profile => profile;
     public BackupStatus Status => Volatile.Read(ref status);
+    public IReadOnlyList<PendingFile> PendingFiles => Status.PendingFiles;
+    public int PendingCount => Status.PendingCount;
+    public DateTimeOffset? LastSuccessfulScanUtc => Status.LastSuccessfulScanUtc;
     public event Action<string>? Message;
     public event Action<CopyProgress?>? Progress;
 
@@ -38,10 +41,20 @@ public sealed class BackupEngine : IDisposable
                 || state.BackupDirectory != PathSafety.Normalize(profile.BackupDirectory))
                 throw new SafetyException(L.T("設定と管理記録が一致しません。既存の管理記録は上書きしません。"));
             state.Files = new Dictionary<string, FileRecord>(state.Files, StringComparer.OrdinalIgnoreCase);
-            foreach (var (relative, record) in state.Files)
+            // Earlier states only recorded completed scans, all of which were successful.
+            if (state.PendingFiles.Count == 0) state.LastSuccessfulScanUtc ??= state.LastScanUtc;
+            var held = new PendingSet(state.PendingFiles, keepPrevious: true);
+            var paths = state.Files.Keys.Union(state.PendingFiles.Select(f => f.RelativePath), StringComparer.OrdinalIgnoreCase);
+            foreach (var relative in paths)
             {
-                PathSafety.Resolve(profile.SourceDirectory, relative);
-                PathSafety.Resolve(profile.BackupDirectory, relative);
+                try { PathSafety.Resolve(profile.SourceDirectory, relative); }
+                catch (Exception error) when (held.Record(relative, error)) { }
+                try { PathSafety.Resolve(profile.BackupDirectory, relative); }
+                catch (Exception error) when (held.Record(relative, error)) { }
+            }
+            state.PendingFiles = held.Files;
+            foreach (var record in state.Files.Values)
+            {
                 if (record.BackupHash != null && (record.BackupHash.Length != 64 || !record.BackupHash.All(Uri.IsHexDigit)))
                     throw new SafetyException(L.T("管理記録のハッシュが不正です。"));
             }
@@ -59,11 +72,12 @@ public sealed class BackupEngine : IDisposable
         try
         {
             ValidateRoots(state.Initialized);
-            var source = FileInventory.Read(profile.SourceDirectory, token, profile.Filter);
+            var held = new PendingSet(state.PendingFiles);
+            var source = FileInventory.Read(profile.SourceDirectory, token, profile.Filter, held);
             var changes = new List<FileChange>();
             foreach (var file in source.Files.Values)
             {
-                var targetHash = FileInventory.HashIfExists(PathSafety.Resolve(profile.BackupDirectory, file.RelativePath));
+                if (!TryDestinationHash(file.RelativePath, held, out var targetHash)) continue;
                 state.Files.TryGetValue(file.RelativePath, out var record);
                 var action = targetHash == file.Hash ? "一致"
                     : record == null && targetHash != null ? "初回競合（上書き禁止）"
@@ -72,8 +86,9 @@ public sealed class BackupEngine : IDisposable
                 changes.Add(new FileChange(file.RelativePath, action, file.Hash, targetHash));
             }
             foreach (var (relative, record) in state.Files)
-                if (!source.Files.ContainsKey(relative))
+                if (!source.Files.ContainsKey(relative) && !held.Contains(relative) && TryDestinationHash(relative, held, out _))
                     changes.Add(new FileChange(relative, profile.Filter.Includes(relative) ? "削除済み・バックアップ保持" : "対象外・バックアップ保持", null, record.BackupHash));
+            AddPendingChanges(changes, held);
             return changes;
         }
         finally { gate.Release(); }
@@ -87,12 +102,13 @@ public sealed class BackupEngine : IDisposable
             if (state.Initialized) throw new SafetyException(L.T("初回コピーは完了しています。"));
             ValidateRoots(false);
             Progress?.Invoke(new CopyProgress(0, 0, null));
-            var inventory = FileInventory.Read(profile.SourceDirectory, token, profile.Filter);
+            var held = new PendingSet(state.PendingFiles);
+            var inventory = FileInventory.Read(profile.SourceDirectory, token, profile.Filter, held);
             var initialIdentity = PathSafety.DirectoryIdentity(profile.SourceDirectory);
             // Check every existing destination BEFORE creating a checkpoint or modifying destination files.
             foreach (var file in inventory.Files.Values)
             {
-                var existing = FileInventory.HashIfExists(PathSafety.Resolve(profile.BackupDirectory, file.RelativePath));
+                if (!TryDestinationHash(file.RelativePath, held, out var existing)) continue;
                 if (existing != null && existing != file.Hash)
                     throw new SafetyException(L.F($"コピー先に異なる内容があります。上書きしません: {file.RelativePath}"));
             }
@@ -113,7 +129,8 @@ public sealed class BackupEngine : IDisposable
             foreach (var file in inventory.Files.Values)
             {
                 token.ThrowIfCancellationRequested();
-                snapshot.Add(FileInventory.Capture(profile.SourceDirectory, file.RelativePath, checkpoint, file.Hash));
+                if (FileInventory.TryCapture(profile.SourceDirectory, file.RelativePath, checkpoint, file.Hash, held) is { } captured)
+                    snapshot.Add(captured);
             }
             JsonFiles.Write(Path.Combine(checkpoint, ".msys-backup-snapshot.json"), snapshot);
             if (PathSafety.DirectoryIdentity(profile.SourceDirectory) != initialIdentity)
@@ -134,10 +151,9 @@ public sealed class BackupEngine : IDisposable
             {
                 token.ThrowIfCancellationRequested();
                 Progress?.Invoke(new CopyProgress(state.Files.Count, snapshot.Count, file.RelativePath));
-                var destination = PathSafety.Resolve(profile.BackupDirectory, file.RelativePath);
-                var existing = FileInventory.HashIfExists(destination);
-                if (existing != file.Hash)
-                    WriteVerified(PathSafety.Resolve(checkpoint, file.RelativePath), destination, null, file.Hash, "initial-copy", file.RelativePath);
+                if (held.Contains(file.RelativePath) || !TryDestinationHash(file.RelativePath, held, out var existing)) continue;
+                if (existing != file.Hash && !WriteVerified(PathSafety.Resolve(checkpoint, file.RelativePath),
+                    profile.BackupDirectory, null, file.Hash, "initial-copy", file.RelativePath, held)) continue;
                 state.Files[file.RelativePath] = new FileRecord
                 {
                     BackupHash = file.Hash, Length = file.Length, LastCopiedUtc = DateTimeOffset.UtcNow
@@ -147,8 +163,8 @@ public sealed class BackupEngine : IDisposable
             state.Initialized = true;
             state.Mode = BackupMode.Stopped;
             state.Notice = L.F($"初回のローカル退避: {checkpoint}。クラウドに同期する場合は、同期の状態も確認してください。");
-            Save();
-            Log(L.T("初回退避とコピーを完了しました。自動コピーは停止中です。"));
+            FinishScan(held);
+            Log(state.PendingFiles.Count == 0 ? L.T("初回退避とコピーを完了しました。自動コピーは停止中です。") : state.Notice!);
             return checkpoint;
         }
         finally { Progress?.Invoke(null); gate.Release(); }
@@ -164,7 +180,10 @@ public sealed class BackupEngine : IDisposable
                 throw new SafetyException(L.T("復元モードです。「復元を完了して停止状態に戻す」を先に実行してください。"));
             if (state.Mode == BackupMode.NeedsReview)
                 throw new SafetyException(L.T("コピー先が変更されています。復元または退避付き再同期で確認してください。"));
-            ValidateDestination();
+            // Resume only checks destinations. Keep existing holds until a complete scan.
+            var held = new PendingSet(state.PendingFiles, keepPrevious: true);
+            ValidateDestination(held: held);
+            state.PendingFiles = held.Files;
             state.Mode = BackupMode.Running;
             state.Notice = null;
             Save();
@@ -190,33 +209,33 @@ public sealed class BackupEngine : IDisposable
             if (state.Mode != BackupMode.Running) throw new SafetyException(L.T("自動コピーは開始されていません。"));
             ValidateRoots(true);
             Progress?.Invoke(new CopyProgress(0, 0, null));
-            var inventory = FileInventory.Read(profile.SourceDirectory, token, profile.Filter);
-            ValidateDestination();
+            var held = new PendingSet(state.PendingFiles);
+            var inventory = FileInventory.Read(profile.SourceDirectory, token, profile.Filter, held);
+            ValidateDestination(held: held);
             // Unmanaged collisions must be checked before any update in this scan.
             foreach (var file in inventory.Files.Values)
                 if (!state.Files.ContainsKey(file.RelativePath))
-                {
-                    var existing = FileInventory.HashIfExists(PathSafety.Resolve(profile.BackupDirectory, file.RelativePath));
-                    if (existing != null && existing != file.Hash)
-                        Review(L.F($"新しいファイルのコピー先に異なる内容があります: {file.RelativePath}"));
-                }
+                    CheckNewDestination(file, held);
             var changes = new List<FileChange>();
             var copied = 0;
-            var pending = inventory.Files.Values.Count(f => !state.Files.TryGetValue(f.RelativePath, out var known) || known.BackupHash != f.Hash);
+            var pending = inventory.Files.Values.Count(f => !held.Contains(f.RelativePath)
+                && (!state.Files.TryGetValue(f.RelativePath, out var known) || known.BackupHash != f.Hash));
             foreach (var relative in inventory.Directories)
                 Directory.CreateDirectory(PathSafety.Resolve(profile.BackupDirectory, relative));
             foreach (var file in inventory.Files.Values)
             {
                 token.ThrowIfCancellationRequested();
+                if (held.Contains(file.RelativePath)) continue;
                 state.Files.TryGetValue(file.RelativePath, out var record);
-                var destination = PathSafety.Resolve(profile.BackupDirectory, file.RelativePath);
-                var existing = record?.BackupHash ?? FileInventory.HashIfExists(destination);
+                var existing = record == null ? CheckNewDestination(file, held) : record.BackupHash;
+                if (held.Contains(file.RelativePath)) continue;
                 if (file.Hash != existing)
                 {
                     Progress?.Invoke(new CopyProgress(copied, pending, file.RelativePath));
                     var stage = NewRecoveryFolder("copy-stage");
-                    FileInventory.Capture(profile.SourceDirectory, file.RelativePath, stage, file.Hash);
-                    WriteVerified(PathSafety.Resolve(stage, file.RelativePath), destination, existing, file.Hash, "backup-before-update", file.RelativePath);
+                    if (FileInventory.TryCapture(profile.SourceDirectory, file.RelativePath, stage, file.Hash, held) == null) continue;
+                    if (!WriteVerified(PathSafety.Resolve(stage, file.RelativePath), profile.BackupDirectory,
+                        existing, file.Hash, "backup-before-update", file.RelativePath, held)) continue;
                     copied++;
                     changes.Add(new FileChange(file.RelativePath, existing == null ? "新規コピー" : "更新", file.Hash, existing));
                     record = new FileRecord { BackupHash = file.Hash, Length = file.Length, LastCopiedUtc = DateTimeOffset.UtcNow };
@@ -228,17 +247,18 @@ public sealed class BackupEngine : IDisposable
                 else record.DeletedFromSourceUtc = null;
             }
             foreach (var (relative, record) in state.Files)
-                if (!inventory.Files.ContainsKey(relative))
+                if (!inventory.Files.ContainsKey(relative) && !held.Contains(relative))
                 {
                     if (!profile.Filter.Includes(relative)) continue; // Filtered out is not deleted.
                     record.DeletedFromSourceUtc ??= DateTimeOffset.UtcNow;
                     changes.Add(new FileChange(relative, "削除済み・バックアップ保持", null, record.BackupHash));
                 }
             state.Directories = inventory.Directories.ToList();
+            AddPendingChanges(changes, held);
             state.LastScanUtc = DateTimeOffset.UtcNow;
             state.Notice = L.T("ローカルコピーの照合完了。クラウドに同期する場合は、同期の状態も確認してください。");
-            Save();
-            Log(L.F($"照合完了: コピー {copied} 件、削除済み保持 {state.Files.Values.Count(f => f.DeletedFromSourceUtc != null)} 件。"));
+            FinishScan(held);
+            Log(state.PendingFiles.Count > 0 ? state.Notice! : L.F($"照合完了: コピー {copied} 件、削除済み保持 {state.Files.Values.Count(f => f.DeletedFromSourceUtc != null)} 件。"));
             return new ScanResult(changes, copied, state.Files.Values.Count(f => f.DeletedFromSourceUtc != null), state.LastScanUtc.Value);
         }
         finally { Progress?.Invoke(null); gate.Release(); }
@@ -330,7 +350,7 @@ public sealed class BackupEngine : IDisposable
                     token.ThrowIfCancellationRequested();
                     ValidateRoots(true);
                     WriteVerified(PathSafety.Resolve(plan.StageDirectory, item.RelativePath),
-                        PathSafety.Resolve(profile.SourceDirectory, item.RelativePath), item.OriginalHash,
+                        profile.SourceDirectory, item.OriginalHash,
                         item.StagedHash, "source-write-rollback", item.RelativePath);
                     receipt.Applied.Add(item.RelativePath);
                     JsonFiles.Write(receiptPath, receipt);
@@ -425,10 +445,45 @@ public sealed class BackupEngine : IDisposable
             throw new SafetyException(L.T("コピー先の所有情報が一致しません。"));
     }
 
-    private void ValidateDestination(bool enterReview = true)
+    private static void AddPendingChanges(List<FileChange> changes, PendingSet held)
+    {
+        foreach (var file in held.Files)
+            changes.Add(new FileChange(file.RelativePath, L.T("保留中"), null, null) { Pending = file });
+    }
+
+    private void FinishScan(PendingSet held)
+    {
+        state.PendingFiles = held.Files;
+        if (state.PendingFiles.Count == 0) state.LastSuccessfulScanUtc = state.LastScanUtc ?? DateTimeOffset.UtcNow;
+        else state.Notice = L.F($"{state.PendingFiles.Count} 件のファイルのコピーを保留しています。");
+        Save();
+    }
+
+    private bool TryDestinationHash(string relative, PendingSet? held, out string? hash)
+    {
+        try
+        {
+            hash = FileInventory.HashIfExists(PathSafety.Resolve(profile.BackupDirectory, relative));
+            return true;
+        }
+        catch (Exception error) when (held != null && held.Record(relative, error))
+        {
+            hash = null;
+            return false;
+        }
+    }
+
+    private string? CheckNewDestination(SnapshotFile file, PendingSet held)
+    {
+        if (TryDestinationHash(file.RelativePath, held, out var hash) && hash != null && hash != file.Hash)
+            Review(L.F($"新しいファイルのコピー先に異なる内容があります: {file.RelativePath}"));
+        return hash;
+    }
+
+    private void ValidateDestination(bool enterReview = true, PendingSet? held = null)
     {
         foreach (var (relative, record) in state.Files)
-            if (FileInventory.HashIfExists(PathSafety.Resolve(profile.BackupDirectory, relative)) != record.BackupHash)
+            if (TryDestinationHash(relative, held, out var hash) && hash != record.BackupHash)
             {
                 var message = L.F($"コピー先が変更・削除されています。上書きしません: {relative}");
                 if (enterReview) Review(message);
@@ -457,17 +512,24 @@ public sealed class BackupEngine : IDisposable
         return folder;
     }
 
-    private void WriteVerified(string stagedFile, string destination, string? expectedHash, string newHash, string purpose, string relative)
+    private bool WriteVerified(string stagedFile, string destinationRoot, string? expectedHash, string newHash,
+        string purpose, string relative, PendingSet? held = null)
     {
-        PathSafety.EnsureSingleLinkForWrite(destination);
         using var input = FileInventory.OpenStable(stagedFile);
         if (FileInventory.Hash(input) != newHash) throw new SafetyException(L.T("コピー元の退避データが一致しません。"));
-        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-        PathSafety.EnsureSingleLinkForWrite(destination);
-        var existed = File.Exists(destination);
-        if (existed != (expectedHash != null)) throw new SafetyException(L.F($"確認後にコピー先が変わりました: {relative}"));
-        using var output = new FileStream(destination, existed ? FileMode.Open : FileMode.CreateNew,
-            FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.WriteThrough);
+        FileStream stream;
+        var existed = expectedHash != null;
+        try
+        {
+            var destination = PathSafety.Resolve(destinationRoot, relative);
+            if (held == null) Directory.CreateDirectory(Path.GetDirectoryName(destination)!); // Restore may recreate missing folders.
+            PathSafety.EnsureSingleLinkForWrite(destination);
+            if (File.Exists(destination) != existed) throw new SafetyException(L.F($"確認後にコピー先が変わりました: {relative}"));
+            stream = new FileStream(destination, existed ? FileMode.Open : FileMode.CreateNew,
+                FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.WriteThrough);
+        }
+        catch (Exception error) when (held != null && held.Record(relative, error)) { return false; }
+        using var output = stream;
         var actual = existed ? FileInventory.Hash(output) : null;
         if (actual != expectedHash) throw new SafetyException(L.F($"確認後にコピー先が変更されました。上書きしません: {relative}"));
         string? previous = null;
@@ -500,6 +562,7 @@ public sealed class BackupEngine : IDisposable
             }
             throw;
         }
+        return true;
     }
 
     private void Save()
@@ -510,7 +573,11 @@ public sealed class BackupEngine : IDisposable
     }
 
     private void UpdateStatus() => Volatile.Write(ref status, new BackupStatus(state.Initialized, state.Mode,
-        state.Files.Count, state.Files.Values.Count(f => f.DeletedFromSourceUtc != null), state.LastScanUtc, state.Notice));
+        state.Files.Count, state.Files.Values.Count(f => f.DeletedFromSourceUtc != null), state.LastScanUtc, state.Notice)
+    {
+        PendingFiles = state.PendingFiles.AsReadOnly(),
+        LastSuccessfulScanUtc = state.LastSuccessfulScanUtc
+    });
 
     private void Log(string message)
     {

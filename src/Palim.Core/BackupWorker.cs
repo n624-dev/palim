@@ -61,7 +61,9 @@ public sealed class BackupWorker(BackupEngine engine) : IAsyncDisposable
         {
             try
             {
-                var notified = await wake.WaitAsync(TimeSpan.FromSeconds(engine.Profile.ScanIntervalSeconds), token);
+                var seconds = engine.Profile.ScanIntervalSeconds;
+                if (engine.Status.PendingCount > 0) seconds = Math.Min(seconds, 15);
+                var notified = await wake.WaitAsync(TimeSpan.FromSeconds(seconds), token);
                 if (notified)
                 {
                     var deadline = DateTimeOffset.UtcNow.AddSeconds(30);

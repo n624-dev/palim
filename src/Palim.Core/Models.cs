@@ -39,16 +39,27 @@ public sealed class BackupState
     public bool Initialized { get; set; }
     public BackupMode Mode { get; set; } = BackupMode.Stopped;
     public DateTimeOffset? LastScanUtc { get; set; }
+    public DateTimeOffset? LastSuccessfulScanUtc { get; set; }
+    public List<PendingFile> PendingFiles { get; set; } = [];
     public string? Notice { get; set; }
     public Dictionary<string, FileRecord> Files { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public List<string> Directories { get; set; } = [];
 }
 
+public sealed record PendingFile(string RelativePath, string Reason, DateTimeOffset SinceUtc);
 public sealed record BackupStatus(bool Initialized, BackupMode Mode, int TrackedFiles,
-    int RetainedDeleted, DateTimeOffset? LastScanUtc, string? Notice);
+    int RetainedDeleted, DateTimeOffset? LastScanUtc, string? Notice)
+{
+    public DateTimeOffset? LastSuccessfulScanUtc { get; init; }
+    public IReadOnlyList<PendingFile> PendingFiles { get; init; } = [];
+    public int PendingCount => PendingFiles.Count;
+}
 public sealed record BackupOwner(string ProfileId, string SourceIdentity, string BackupIdentity);
 
-public sealed record FileChange(string RelativePath, string Action, string? SourceHash, string? BackupHash);
+public sealed record FileChange(string RelativePath, string Action, string? SourceHash, string? BackupHash)
+{
+    public PendingFile? Pending { get; init; }
+}
 public sealed record ScanResult(IReadOnlyList<FileChange> Changes, int Copied, int RetainedDeleted, DateTimeOffset CompletedUtc);
 public sealed record SnapshotFile(string RelativePath, string Hash, long Length);
 public sealed record RestoreItem(string RelativePath, string StagedHash, string? OriginalHash);
