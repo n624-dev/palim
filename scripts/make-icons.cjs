@@ -24,13 +24,18 @@ const marks = {
   pause: ['#eab308', white('M-3-4.5v9M3-4.5v9', 3.2)],
   warn: ['#ea580c', white('M0-5.5v5.5M0 5v.1', 3.6)],
 };
+// Like the Windows Security tray icon: a large round mark, with a see-through gap cut out of the drawing around it.
 function mark(name) {
   if (!name) return '';
-  const [colour, glyph] = marks[name], r = 15, at = 46;
-  return `<circle cx="${at}" cy="${at}" r="${r}" fill="${colour}" stroke="#fff" stroke-width="3"/><g transform="translate(${at} ${at}) scale(${r / 10})">${glyph}</g>`;
+  const [colour, glyph] = marks[name];
+  return `<circle cx="46" cy="46" r="18" fill="${colour}"/><g transform="translate(46 46) scale(1.8)">${glyph}</g>`;
+}
+function drawing(name) {
+  if (!name) return art();
+  return `<mask id="cut" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64"><rect width="64" height="64" fill="#fff"/><circle cx="46" cy="46" r="22" fill="#000"/></mask><g mask="url(#cut)">${art()}</g>${mark(name)}`;
 }
 const svg = (name, size, shown = size) =>
-  `<svg xmlns="http://www.w3.org/2000/svg" width="${shown}" height="${shown}" viewBox="0 0 64 64">${art()}${mark(name)}</svg>`;
+  `<svg xmlns="http://www.w3.org/2000/svg" width="${shown}" height="${shown}" viewBox="0 0 64 64">${drawing(name)}</svg>`;
 
 // Small and large icon sizes for 100% to 300% display scaling, so Windows never has to resize one.
 const sizes = [16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80, 96, 128, 256];
