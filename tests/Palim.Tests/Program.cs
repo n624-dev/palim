@@ -7,6 +7,104 @@ Directory.CreateDirectory(root);
 var failures = new List<string>();
 var tests = new (string Name, Func<Task> Run)[]
 {
+    ("Integrity reports destination and history damage without changing backup state", async () =>
+    {
+        using var fixture = new Fixture(root);
+        foreach (var name in new[] { "a.txt", "b.txt", "c.txt", "d.txt" }) fixture.Write(name, "first");
+        await fixture.Engine.InitializeAsync();
+        await fixture.Engine.ResumeAsync();
+        fixture.Write("a.txt", "second");
+        File.Delete(fixture.Source("b.txt"));
+        await fixture.Engine.SyncAsync();
+        var status = fixture.Engine.Status;
+        var state = Path.Combine(fixture.Profile.StateDirectory, "state.json");
+        var journal = Path.Combine(fixture.Profile.StateDirectory, "history.jsonl");
+        var before = File.ReadAllText(state);
+        var entries = await fixture.Engine.ReadHistoryAsync();
+        var update = entries.Single(e => e.Kind == HistoryKind.Updated);
+        var preserved = fixture.Engine.GetPreservedPath(update)!;
+        var missing = fixture.Engine.GetPreservedPath(entries.Single(e => e.RelativePath == "d.txt"))!;
+        var locked = fixture.Engine.GetPreservedPath(entries.Single(e => e.RelativePath == "c.txt"))!;
+        var log = File.ReadAllText(journal);
+        var stamp = File.GetLastWriteTimeUtc(fixture.Backup("a.txt"));
+        fixture.WriteBackup("a.txt", "alterd");
+        File.SetLastWriteTimeUtc(fixture.Backup("a.txt"), stamp);
+        File.Delete(fixture.Backup("b.txt"));
+        File.WriteAllText(preserved, "other");
+        File.Delete(missing);
+        using var busy = File.Open(fixture.Backup("c.txt"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        using var held = File.Open(locked, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var steps = new List<CopyProgress>();
+        var report = await fixture.Engine.VerifyIntegrityAsync(new InlineProgress(steps.Add));
+        True(report.HistoryComplete);
+        Equal(4, report.DestinationCount);
+        Equal(5, report.HistoryCount);
+        Equal(3, report.VerifiedCount);
+        Equal(2, report.MissingCount);
+        Equal(2, report.ChangedCount);
+        Equal(2, report.UnreadableCount);
+        True(report.Problems.Contains(new("a.txt", IntegrityProblemKind.Changed, update)));
+        True(report.Problems.Contains(new("b.txt", IntegrityProblemKind.Missing, null)));
+        True(report.Problems.Contains(new("c.txt", IntegrityProblemKind.Unreadable, null)));
+        True(steps.Select(step => step.Done).SequenceEqual(Enumerable.Range(0, 10)));
+        Equal(new CopyProgress(9, 9, null), steps.Last());
+        Equal(status, fixture.Engine.Status);
+        Equal(before, File.ReadAllText(state));
+        Equal(log, File.ReadAllText(journal));
+        Equal("alterd", fixture.ReadBackup("a.txt"));
+        Equal("other", File.ReadAllText(preserved));
+        False(File.Exists(missing) || File.Exists(fixture.Backup("b.txt")));
+    }),
+    ("Integrity cancellation releases the session and missing journals stay absent", async () =>
+    {
+        using var fixture = new Fixture(root);
+        fixture.Write("a.txt", "data");
+        await fixture.Engine.InitializeAsync();
+        fixture.Engine.Dispose();
+        var catalog = new FolderCatalog(Path.Combine(fixture.Root, "app"));
+        await using var session = new FolderSession(catalog, fixture.Profile);
+        using var cancel = new CancellationTokenSource();
+        var check = session.VerifyIntegrityAsync(new InlineProgress(_ => cancel.Cancel()), cancel.Token);
+        try { await check; } catch (OperationCanceledException) { }
+        True(check.IsCanceled);
+        Equal(2, (await session.VerifyIntegrityAsync()).VerifiedCount);
+        var journal = Path.Combine(fixture.Profile.StateDirectory, "history.jsonl");
+        File.Delete(journal);
+        var report = await session.VerifyIntegrityAsync();
+        False(report.HistoryComplete);
+        Equal(1, report.VerifiedCount);
+        False(File.Exists(journal));
+    }),
+    ("Integrity flags incomplete history and checks valid versions around torn lines", async () =>
+    {
+        using var fixture = new Fixture(root);
+        fixture.Write("a.txt", "first");
+        await fixture.Engine.InitializeAsync();
+        var journal = Path.Combine(fixture.Profile.StateDirectory, "history.jsonl");
+        var entry = (await fixture.Engine.ReadHistoryAsync()).Single();
+        var invalid = entry with { PreservedPath = "../a.txt" };
+        File.AppendAllText(journal, "{broken\n" + JsonSerializer.Serialize(invalid) + "\n");
+        var report = await fixture.Engine.VerifyIntegrityAsync();
+        False(report.HistoryComplete);
+        Equal(2, report.VerifiedCount);
+        Equal(IntegrityProblemKind.Unreadable, report.Problems.Single().Kind);
+    }),
+    ("Integrity refuses linked copies even when their contents match", async () =>
+    {
+        using var fixture = new Fixture(root);
+        fixture.Write("a.txt", "data");
+        await fixture.Engine.InitializeAsync();
+        var entry = (await fixture.Engine.ReadHistoryAsync()).Single();
+        foreach (var path in new[] { fixture.Backup("a.txt"), fixture.Engine.GetPreservedPath(entry)! })
+        {
+            File.Delete(path);
+            if (OperatingSystem.IsWindows()) True(Native.CreateHardLinkW(path, fixture.Source("a.txt"), IntPtr.Zero));
+            else File.CreateSymbolicLink(path, fixture.Source("a.txt"));
+        }
+        var report = await fixture.Engine.VerifyIntegrityAsync();
+        Equal(2, report.UnreadableCount);
+        Equal(0, report.VerifiedCount);
+    }),
     ("Copy stages are temporary and startup cleanup is confined to direct stages", async () =>
     {
         using var fixture = new Fixture(root);
@@ -767,6 +865,11 @@ static void ThrowsSync(Action action)
 {
     try { action(); } catch (Exception error) when (error is IOException or ArgumentException or JsonException) { return; }
     throw new Exception("Expected a safe rejection");
+}
+
+sealed class InlineProgress(Action<CopyProgress> report) : IProgress<CopyProgress>
+{
+    public void Report(CopyProgress value) => report(value);
 }
 
 sealed class Fixture : IDisposable

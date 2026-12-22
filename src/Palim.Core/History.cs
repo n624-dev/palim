@@ -22,23 +22,25 @@ public sealed partial class BackupEngine
         try
         {
             EnsureJournal(token);
-            var entries = new List<HistoryEntry>();
-            foreach (var line in File.ReadLines(JournalPath))
-            {
-                token.ThrowIfCancellationRequested();
-                try
-                {
-                    var entry = JsonSerializer.Deserialize<HistoryEntry>(line, JournalOptions);
-                    if (entry != null && !string.IsNullOrWhiteSpace(entry.RelativePath) && Enum.IsDefined(entry.Kind)
-                        && (relativePath == null || SamePath(entry.RelativePath, relativePath)))
-                        entries.Add(entry);
-                }
-                catch (JsonException) { } // A crash fragment may remain between good lines after restart.
-            }
+            var entries = ReadJournal(token).OfType<HistoryEntry>()
+                .Where(e => relativePath == null || SamePath(e.RelativePath, relativePath)).ToList();
             entries.Reverse();
             return entries.OrderByDescending(e => e.TimeUtc).ToArray();
         }
         finally { gate.Release(); }
+    }
+
+    private IEnumerable<HistoryEntry?> ReadJournal(CancellationToken token)
+    {
+        foreach (var line in File.ReadLines(JournalPath))
+        {
+            token.ThrowIfCancellationRequested();
+            HistoryEntry? entry = null;
+            try { entry = JsonSerializer.Deserialize<HistoryEntry>(line, JournalOptions); }
+            catch (JsonException) { } // A crash fragment may remain between good lines after restart.
+            yield return entry != null && !string.IsNullOrWhiteSpace(entry.RelativePath) && Enum.IsDefined(entry.Kind)
+                ? entry : null;
+        }
     }
 
     private static bool SamePath(string left, string right) =>
@@ -46,14 +48,20 @@ public sealed partial class BackupEngine
 
     public string? GetPreservedPath(HistoryEntry entry)
     {
+        var path = ResolvePreservedPath(entry);
+        if (path == null) return null;
+        PathSafety.EnsureSingleLinkForWrite(path);
+        return File.Exists(path) ? path : null;
+    }
+
+    private string? ResolvePreservedPath(HistoryEntry entry)
+    {
         if (entry.PreservedPath == null || string.IsNullOrEmpty(entry.PreservedHash)) return null;
         var parts = entry.PreservedPath.Split(['/', '\\'], 2);
         if (parts.Length != 2 || !TryFolder(parts[0], out var kind, out _) || kind != entry.Kind
             || !SamePath(parts[1], entry.RelativePath)) return null;
         var root = PathSafety.Resolve(profile.RecoveryDirectory, parts[0]);
-        var path = PathSafety.Resolve(root, entry.RelativePath);
-        PathSafety.EnsureSingleLinkForWrite(path);
-        return File.Exists(path) ? path : null;
+        return PathSafety.Resolve(root, entry.RelativePath);
     }
 
     public async Task<RestorePlan> PrepareHistoryRestoreAsync(HistoryEntry entry, CancellationToken token = default)
