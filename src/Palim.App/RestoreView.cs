@@ -47,6 +47,7 @@ internal static class RestoreView
         Choose(L.T("表示中をすべて選ぶ"), true);
         Choose(L.T("表示中の選択を外す"), false);
         var menu = new Button { Content = Ui.Icon("\uE712", 16), Flyout = more };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(menu, "RestoreViewMenu");
         Filter();
 
         var input = session.Profile.BackupDirectory;

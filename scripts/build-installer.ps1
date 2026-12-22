@@ -30,7 +30,11 @@ foreach ($arch in 'x64', 'arm64') {
     foreach ($notice in 'LICENSE.txt', 'ThirdPartyNotices.txt') {
         Copy-Item -LiteralPath (Join-Path $dotnetRoot $notice) -Destination (Join-Path $licenses "dotnet-$notice")
     }
-    $sdk = Join-Path $(if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $HOME '.nuget/packages' }) 'microsoft.windowsappsdk.winui/2.3.9'
+    # The package version comes from the project file, so a dependency update needs no change here.
+    [xml]$project = Get-Content -LiteralPath (Join-Path $root 'src/Palim.App/Palim.App.csproj') -Raw
+    $winui = $project.SelectSingleNode("//PackageReference[@Include='Microsoft.WindowsAppSDK.WinUI']").Version
+    $packages = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $HOME '.nuget/packages' }
+    $sdk = Join-Path $packages "microsoft.windowsappsdk.winui/$winui"
     Copy-Item -LiteralPath (Join-Path $sdk 'license.txt') -Destination (Join-Path $licenses 'WindowsAppSDK-license.txt')
     Copy-Item -LiteralPath (Join-Path $sdk 'NOTICE.txt') -Destination (Join-Path $licenses 'WindowsAppSDK-NOTICE.txt')
     Copy-Item -LiteralPath (Join-Path (Split-Path $compiler) 'license.txt') -Destination (Join-Path $licenses 'InnoSetup.txt')

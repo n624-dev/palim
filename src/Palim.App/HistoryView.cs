@@ -23,6 +23,7 @@ internal static class HistoryView
             if (Chosen() is { } entry) await DiffView.ShowAsync(window, session, entry);
         });
         var more = new Button { Content = Ui.Icon("\uE712", 16), Flyout = new MenuFlyout { Items = { compare } } };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(more, "HistoryViewMenu");
 
         var shown = Page;
         var next = Ui.Link(L.T("さらに表示"), () => { });

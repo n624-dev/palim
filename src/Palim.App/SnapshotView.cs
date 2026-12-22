@@ -57,6 +57,7 @@ internal static class SnapshotView
         var open = new MenuFlyoutItem { Text = L.T("保存場所を開く"), IsEnabled = snapshots.Length > 0 };
         open.Click += (_, _) => window.Run(() => { AppModel.OpenDirectory(session.Engine.SnapshotDirectory); return Task.CompletedTask; });
         var more = new Button { Content = Ui.Icon("", 16), Flyout = new MenuFlyout { Items = { delete, change, reset, open } } };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(more, "SnapshotViewMenu");
         list.SelectionChanged += (_, _) => restore.IsEnabled = delete.IsEnabled = Chosen() != null;
 
         var grid = new Grid { Padding = new Thickness(32, 12, 32, 20), RowSpacing = 10, MaxWidth = 760 };
