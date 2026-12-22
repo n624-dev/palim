@@ -7,7 +7,9 @@ internal sealed class Tray : IDisposable
 {
     private const uint Callback = 0x8001, AddIcon = 0, ModifyIcon = 1, DeleteIcon = 2;
     private readonly IntPtr window;
-    private readonly IntPtr icon;
+    private readonly string folder;
+    private readonly Dictionary<string, IntPtr> icons = [];
+    private IntPtr icon;
     private readonly uint taskbarCreated = RegisterWindowMessageW("TaskbarCreated");
     private readonly SubclassProcedure procedure; // Kept alive while the window can call it.
     private string tip = "Palim";
@@ -17,20 +19,31 @@ internal sealed class Tray : IDisposable
     /// <summary>Menu entries, read each time the menu opens.</summary>
     public Func<IReadOnlyList<(string Text, Action Run)>> Menu { get; set; } = () => [];
 
-    public Tray(IntPtr window, string iconPath)
+    public Tray(IntPtr window, string folder)
     {
         this.window = window;
-        icon = LoadImageW(IntPtr.Zero, iconPath, 1, GetSystemMetrics(49), GetSystemMetrics(50), 0x10);
+        this.folder = folder;
+        icon = Load("app.ico");
         procedure = Handle;
         SetWindowSubclass(window, procedure, 1, 0);
         Send(AddIcon);
     }
 
-    public void SetTip(string text)
+    /// <summary>Shows one of the .ico files next to the app (the state is drawn into it) with its tooltip.</summary>
+    public void SetState(string file, string text)
     {
-        if (text == tip) return;
-        tip = text;
+        var next = Load(file);
+        if (next == IntPtr.Zero) next = icon;
+        if (next == icon && text == tip) return;
+        (icon, tip) = (next, text);
         Send(ModifyIcon);
+    }
+
+    private IntPtr Load(string file)
+    {
+        if (!icons.TryGetValue(file, out var loaded))
+            icons[file] = loaded = LoadImageW(IntPtr.Zero, Path.Combine(folder, file), 1, GetSystemMetrics(49), GetSystemMetrics(50), 0x10);
+        return loaded;
     }
 
     public void Notify(string message) => Send(ModifyIcon, message);
@@ -77,7 +90,8 @@ internal sealed class Tray : IDisposable
     {
         Send(DeleteIcon);
         RemoveWindowSubclass(window, procedure, 1);
-        if (icon != IntPtr.Zero) DestroyIcon(icon);
+        foreach (var loaded in icons.Values)
+            if (loaded != IntPtr.Zero) DestroyIcon(loaded);
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]

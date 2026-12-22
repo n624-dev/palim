@@ -45,7 +45,7 @@ public sealed class MainWindow : Window
         Model.Changed += UpdateTray;
         AppWindow.Closing += OnClosing;
 
-        tray = new Tray(WinRT.Interop.WindowNative.GetWindowHandle(this), Path.Combine(AppContext.BaseDirectory, "app.ico"));
+        tray = new Tray(WinRT.Interop.WindowNative.GetWindowHandle(this), AppContext.BaseDirectory);
         commands = new CommandPipe(Model.Catalog.AppDirectory, HandleCommandAsync);
         tray.Open += BringForward;
         tray.Menu = TrayMenu;
@@ -86,10 +86,12 @@ public sealed class MainWindow : Window
     private void UpdateTray()
     {
         var health = Model.Sessions.Select(s => s.Health).ToArray();
-        tray.SetTip("Palim: " + (health.Length == 0 ? L.T("未設定")
-            : health.Any(h => h is FolderHealth.NeedsAttention or FolderHealth.NotReady) ? L.T("確認が必要です")
-            : health.Contains(FolderHealth.Copying) ? L.T("コピー中")
-            : health.All(h => h == FolderHealth.UpToDate) ? L.T("すべて最新です") : L.T("一時停止中")));
+        var (icon, text) = health.Length == 0 ? ("app.ico", L.T("未設定"))
+            : health.Any(h => h is FolderHealth.NeedsAttention or FolderHealth.NotReady) ? ("tray-warn.ico", L.T("確認が必要です"))
+            : health.Contains(FolderHealth.Copying) ? ("tray-copy.ico", L.T("コピー中"))
+            : health.All(h => h == FolderHealth.UpToDate) ? ("tray-ok.ico", L.T("すべて最新です"))
+            : ("tray-pause.ico", L.T("一時停止中"));
+        tray.SetState(icon, "Palim: " + text);
         foreach (var session in Model.Sessions)
         {
             if (session.MassChange == null) announced.Remove(session.Profile.Id + HeldKey);

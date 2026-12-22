@@ -25,7 +25,7 @@
     <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" Version="2.5.1" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.9169" />
     <ProjectReference Include="../Palim.Core/Palim.Core.csproj" />
-    <Content Include="app.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="*.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
   <!-- The unpackaged publish does not carry the compiled XAML resources by itself. -->
   <Target Name="PublishCompiledWinUiResources" AfterTargets="Publish">
