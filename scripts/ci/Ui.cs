@@ -219,8 +219,12 @@ partial class Smoke
                 // Flyouts can live under a separate top-level window.
                 foreach (AutomationElement root in AutomationElement.RootElement.FindAll(TreeScope.Children, process))
                 {
-                    found = root.FindFirst(TreeScope.Descendants, enabled);
-                    if (found != null) return true;
+                    foreach (AutomationElement element in root.FindAll(TreeScope.Descendants, enabled))
+                    {
+                        if (IsCaptionButton(element)) continue;
+                        found = element;
+                        return true;
+                    }
                 }
             }
             catch (ElementNotAvailableException) { }
@@ -228,6 +232,11 @@ partial class Smoke
         }, 25);
         return found!;
     }
+
+    // The window's own Close and Restore buttons share names with app buttons in English.
+    static bool IsCaptionButton(AutomationElement element) =>
+        element.Current.ControlType == ControlType.Button && window != 0
+        && element.Current.BoundingRectangle.Top < AutomationElement.FromHandle(window).Current.BoundingRectangle.Top + 24;
 
     static void Click(string key, ControlType? type = null)
     {
