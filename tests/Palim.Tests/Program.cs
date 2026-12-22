@@ -1138,6 +1138,119 @@ var tests = new (string Name, Func<Task> Run)[]
             .SetValue(fixture.Engine, DateTimeOffset.UtcNow.AddDays(-1));
         Equal(1, (await fixture.Engine.SyncAsync()).Copied);
         Equal("third", fixture.ReadBackup(name));
+    }),
+    ("Takeover restores only missing files and waits for conflicts before claiming", async () =>
+    {
+        var (catalog, source, backup, marker) = TakeoverFolders(root);
+        var original = File.ReadAllText(marker);
+        var nested = Path.Combine("d", "a");
+        Directory.CreateDirectory(Path.Combine(backup, "d"));
+        File.WriteAllText(Path.Combine(backup, nested), "new");
+        File.WriteAllText(Path.Combine(source, "b"), "local");
+        File.WriteAllText(Path.Combine(backup, "b"), "remote");
+        File.WriteAllText(Path.Combine(source, "c"), "same");
+        File.WriteAllText(Path.Combine(backup, "c"), "same");
+        File.WriteAllText(Path.Combine(source, "extra"), "extra");
+        var plan = await catalog.PreviewTakeoverAsync(source, backup, new());
+        Equal(catalog.DetectTakeover(backup), plan.Owner);
+        Equal(nested, plan.ToRestore.Single());
+        Equal("b", plan.Conflicts.Single());
+        Equal("c", plan.Identical.Single());
+        True(await catalog.ApplyTakeoverAsync(plan, true) == null);
+        Equal("local", File.ReadAllText(Path.Combine(source, "b")));
+        Equal("remote", File.ReadAllText(Path.Combine(backup, "b")));
+        Equal("new", File.ReadAllText(Path.Combine(source, nested)));
+        Equal(original, File.ReadAllText(marker));
+        Equal(0, catalog.Folders.Count);
+        File.Move(Path.Combine(source, "b"), Path.Combine(source, "local"));
+        plan = await catalog.PreviewTakeoverAsync(source, backup, new());
+        Equal("b", plan.ToRestore.Single());
+        var adopted = (await catalog.ApplyTakeoverAsync(plan, true))!;
+        Equal(adopted.Id, JsonFiles.Read<BackupOwner>(marker).ProfileId);
+        Equal(original, File.ReadAllText(Directory.GetFiles(adopted.RecoveryDirectory,
+            PathSafety.MarkerName, SearchOption.AllDirectories).Single()));
+        var reopened = new FolderCatalog(catalog.AppDirectory);
+        using var engine = new BackupEngine(reopened.Folders.Single());
+        True(engine.Status.Initialized);
+        Equal(3, engine.Status.TrackedFiles);
+        File.WriteAllText(Path.Combine(source, "c"), "edited");
+        await engine.ResumeAsync();
+        await engine.SyncAsync();
+        Equal("edited", File.ReadAllText(Path.Combine(backup, "c")));
+        Equal("extra", File.ReadAllText(Path.Combine(backup, "extra")));
+    }),
+    ("Takeover without restore needs matching files and skips interrupted stages", async () =>
+    {
+        var (catalog, source, backup, marker) = TakeoverFolders(root);
+        var stage = ".msys-backup-takeover-" + Guid.NewGuid().ToString("N") + ".tmp";
+        File.WriteAllText(Path.Combine(backup, stage), "partial");
+        File.WriteAllText(Path.Combine(backup, "a"), "same");
+        var plan = await catalog.PreviewTakeoverAsync(source, backup, new());
+        Equal("a", plan.ToRestore.Single());
+        await Throws(() => catalog.ApplyTakeoverAsync(plan, false));
+        False(File.Exists(Path.Combine(source, "a")));
+        File.WriteAllText(Path.Combine(source, "a"), "same");
+        plan = await catalog.PreviewTakeoverAsync(source, backup, new());
+        True(await catalog.ApplyTakeoverAsync(plan, false) != null);
+        Equal("a", Path.GetFileName(Directory.GetFiles(source).Single()));
+        Equal("partial", File.ReadAllText(Path.Combine(backup, stage)));
+        ThrowsSync(() => catalog.DetectTakeover(backup));
+    }),
+    ("Takeover rejects stale files, changed markers and a registered owner at another path", async () =>
+    {
+        var (catalog, source, backup, marker) = TakeoverFolders(root);
+        var original = File.ReadAllText(marker);
+        var file = Path.Combine(backup, "a");
+        File.WriteAllText(file, "one");
+        var plan = await catalog.PreviewTakeoverAsync(source, backup, new());
+        File.WriteAllText(file, "two");
+        await Throws(() => catalog.ApplyTakeoverAsync(plan, true));
+        File.WriteAllText(file, "one");
+        File.AppendAllText(marker, " ");
+        await Throws(() => catalog.ApplyTakeoverAsync(plan, true));
+        File.WriteAllText(marker, original);
+        var area = Path.GetDirectoryName(source)!;
+        catalog.Add(catalog.Propose(Path.Combine(area, "x"), Path.Combine(area, "y"), new()) with { Id = plan.Owner.ProfileId });
+        await Throws(() => catalog.ApplyTakeoverAsync(plan, true));
+        await Throws(() => catalog.PreviewTakeoverAsync(source, backup, new()));
+        False(File.Exists(Path.Combine(source, "a")));
+        Equal(original, File.ReadAllText(marker));
+    }),
+    ("Takeover refuses missing or malformed ownership and linked files", async () =>
+    {
+        var (catalog, source, backup, marker) = TakeoverFolders(root);
+        var original = File.ReadAllText(marker);
+        File.Delete(marker);
+        True(catalog.DetectTakeover(backup) == null);
+        await Throws(() => catalog.PreviewTakeoverAsync(source, backup, new()));
+        File.WriteAllText(marker, "{}");
+        await Throws(() => catalog.PreviewTakeoverAsync(source, backup, new()));
+        if (OperatingSystem.IsWindows()) return;
+        File.WriteAllText(marker, original);
+        File.CreateSymbolicLink(Path.Combine(backup, "a"), marker);
+        await Throws(() => catalog.PreviewTakeoverAsync(source, backup, new()));
+    }),
+    ("Takeover stops on incomplete scans and can retry with an empty source", async () =>
+    {
+        var (catalog, source, backup, marker) = TakeoverFolders(root);
+        var original = File.ReadAllText(marker);
+        var file = Path.Combine(backup, "a");
+        File.WriteAllText(file, "keep");
+        var plan = await catalog.PreviewTakeoverAsync(source, backup, new());
+        using (File.Open(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            await Throws(() => catalog.PreviewTakeoverAsync(source, backup, new()));
+            await Throws(() => catalog.ApplyTakeoverAsync(plan, true));
+        }
+        Equal(original, File.ReadAllText(marker));
+        False(File.Exists(Path.Combine(source, "a")));
+        var adopted = (await catalog.ApplyTakeoverAsync(plan, true))!;
+        Equal("keep", File.ReadAllText(Path.Combine(source, "a")));
+        using var engine = new BackupEngine(adopted);
+        var report = await engine.VerifyIntegrityAsync();
+        True(report.HistoryComplete);
+        Equal(1, report.HistoryCount);
+        Equal(0, report.Problems.Count);
     })
 };
 
@@ -1148,6 +1261,18 @@ foreach (var (name, run) in tests)
 }
 Console.WriteLine($"{tests.Length - failures.Count}/{tests.Length} tests passed. Isolated fixtures: {root}");
 return failures.Count == 0 ? 0 : 1;
+
+static (FolderCatalog, string, string, string) TakeoverFolders(string root)
+{
+    var area = Path.Combine(root, Guid.NewGuid().ToString("N")[..8]);
+    var catalog = new FolderCatalog(Path.Combine(area, "app"));
+    var source = Directory.CreateDirectory(Path.Combine(area, "s")).FullName;
+    var backup = Directory.CreateDirectory(Path.Combine(area, "b")).FullName;
+    var marker = Path.Combine(backup, PathSafety.MarkerName);
+    JsonFiles.Write(marker, new BackupOwner(Guid.NewGuid().ToString("N"), "old-source", "old-backup"));
+    File.AppendAllText(marker, "  ");
+    return (catalog, source, backup, marker);
+}
 
 static void True(bool condition) { if (!condition) throw new Exception("Expected true"); }
 static void False(bool condition) => True(!condition);

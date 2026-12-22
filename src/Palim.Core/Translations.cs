@@ -4,6 +4,11 @@ public static class Translations
 {
     public static readonly IReadOnlyDictionary<string, string> English = new Dictionary<string, string>(StringComparer.Ordinal)
     {
+        ["コピー先は登録済みのバックアップに使用されています。"] = "The destination belongs to a registered backup.",
+        ["コピー先をすべて読み取れないため、引き継ぎを中止しました。"] = "Takeover stopped because the destination could not be read completely.",
+        ["作業元をすべて読み取れないため、引き継ぎを中止しました。"] = "Takeover stopped because the source could not be read completely.",
+        ["復元せずに引き継ぐには、コピー先の全ファイルが作業元と一致する必要があります。"] = "To take over without restoring, every destination file must match the source.",
+        ["引き継ぎの確認後に変更がありました。もう一度確認してください。"] = "Changes occurred after the takeover preview. Please review again.",
         ["退避データの保持期間または容量の上限が不正です。"] = "Invalid retention period or size limit for preserved data.",
         ["大量の変更を検出したため、自動コピーを停止しました。上書き予定 {0} 件、作業元で削除 {1} 件。"] = "Automatic copying paused due to widespread changes. Files to overwrite: {0}. Deleted at source: {1}.",
         ["承認できる大量の変更はありません。"] = "There are no mass changes available for approval.",

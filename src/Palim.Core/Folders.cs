@@ -11,7 +11,7 @@ public sealed record CatalogData
 }
 
 /// <summary>The list of backed-up folders, stored in folders.json in the application directory.</summary>
-public sealed class FolderCatalog
+public sealed partial class FolderCatalog
 {
     private readonly string path;
     private volatile CatalogData data;
@@ -74,11 +74,14 @@ public sealed class FolderCatalog
 
     /// <summary>Builds and checks a profile without saving it.</summary>
     public BackupProfile Propose(string source, string destination, FileFilter filter)
+        => Propose(source, destination, filter, true);
+
+    private BackupProfile Propose(string source, string destination, FileFilter filter, bool reuse)
     {
         source = PathSafety.Normalize(source);
         destination = PathSafety.Normalize(destination);
         var earlier = data.Removed.FirstOrDefault(p => Same(p.SourceDirectory, source) && Same(p.BackupDirectory, destination));
-        var id = earlier?.Id ?? Guid.NewGuid().ToString("N");
+        var id = (reuse ? earlier?.Id : null) ?? Guid.NewGuid().ToString("N");
         var profile = new BackupProfile
         {
             Id = id, SourceDirectory = source, BackupDirectory = destination, Filter = filter,

@@ -10,7 +10,7 @@ public sealed record FileInventory(IReadOnlyDictionary<string, SnapshotFile> Fil
     public static FileInventory Read(string root, CancellationToken cancellationToken = default, FileFilter? filter = null) =>
         Read(root, cancellationToken, filter, new PendingSet([]));
 
-    internal static FileInventory Read(string root, CancellationToken cancellationToken, FileFilter? filter, PendingSet held, ScanHashes? hashes = null)
+    internal static FileInventory Read(string root, CancellationToken cancellationToken, FileFilter? filter, PendingSet held, ScanHashes? hashes = null, bool destination = false)
     {
         filter ??= new FileFilter();
         root = PathSafety.Normalize(root);
@@ -26,6 +26,12 @@ public sealed record FileInventory(IReadOnlyDictionary<string, SnapshotFile> Fil
             {
                 PathSafety.Resolve(root, relative);
                 if (!excluded) directories.Add(relative);
+                continue;
+            }
+            if (destination && relative.Equals(PathSafety.MarkerName, StringComparison.OrdinalIgnoreCase)
+                || FolderCatalog.IsTakeoverStage(relative))
+            {
+                PathSafety.EnsureNoLinks(entry.FullName);
                 continue;
             }
             if (!excluded && !seen.Add(relative))
