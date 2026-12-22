@@ -57,6 +57,9 @@ public static class Translations
         ["古い退避データを削除しますか？"] = "Delete old preserved data?",
         ["{0} 件（{1}）が削除されます。元に戻せません。"] = "{0} items ({1}) will be deleted. This cannot be undone.",
         ["削除する"] = "Delete",
+        ["削除したファイルだけ（{0}件）"] = "Deleted files only ({0})",
+        ["表示中をすべて選ぶ"] = "Select all shown",
+        ["表示中の選択を外す"] = "Clear selection of shown",
         // Home
         ["バックアップするフォルダーを追加しましょう"] = "Add a folder to back up",
         ["＋ フォルダーを追加"] = "+ Add folder",

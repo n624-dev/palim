@@ -24,12 +24,29 @@ internal static class RestoreView
         }).ToArray();
         var list = new ListView { SelectionMode = ListViewSelectionMode.None };
         var search = new TextBox { PlaceholderText = L.T("ファイル名で絞り込む") };
+        var deleted = changes.Where(c => c.Action == "削除済み・バックアップ保持").Select(c => c.RelativePath)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var deletedOnly = new CheckBox { Content = L.F($"削除したファイルだけ（{deleted.Count}件）"), MinWidth = 0 };
+        // Searching a folder name and checking everything shown restores a whole folder.
+        CheckBox[] Visible() => boxes.Where(b => ((string)b.Tag).Contains(search.Text, StringComparison.OrdinalIgnoreCase)
+            && (deletedOnly.IsChecked != true || deleted.Contains((string)b.Tag))).ToArray();
         void Filter()
         {
             list.Items.Clear();
-            foreach (var box in boxes.Where(b => ((string)b.Tag).Contains(search.Text, StringComparison.OrdinalIgnoreCase))) list.Items.Add(box);
+            foreach (var box in Visible()) list.Items.Add(box);
         }
         search.TextChanged += (_, _) => Filter();
+        deletedOnly.Click += (_, _) => Filter();
+        var more = new MenuFlyout();
+        void Choose(string text, bool value)
+        {
+            var item = new MenuFlyoutItem { Text = text };
+            item.Click += (_, _) => { foreach (var box in Visible()) box.IsChecked = value; };
+            more.Items.Add(item);
+        }
+        Choose(L.T("表示中をすべて選ぶ"), true);
+        Choose(L.T("表示中の選択を外す"), false);
+        var menu = new Button { Content = Ui.Icon("\uE712", 16), Flyout = more };
         Filter();
 
         var input = session.Profile.BackupDirectory;
@@ -59,7 +76,7 @@ internal static class RestoreView
         [
             Ui.Text(L.F($"{session.Name}: 戻すファイルにチェックしてください"), "Title"),
             Ui.Text(L.T("前の版は、同期サービスのバージョン履歴（OneDrive など）でコピー先を戻してから選びます。"), "Sub"),
-            search, Ui.Card(list), Ui.Columns(8, (from, 0), (change, -1)),
+            Ui.Columns(8, (search, 0), (deletedOnly, -1), (menu, -1)), Ui.Card(list), Ui.Columns(8, (from, 0), (change, -1)),
             Ui.Columns(8, (back, -1), (new Grid(), 0), (finish, -1), (apply, -1))
         ];
         for (var i = 0; i < rows.Length; i++)
