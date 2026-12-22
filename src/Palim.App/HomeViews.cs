@@ -172,7 +172,9 @@ internal static class HomeViews
                 flyout.Items.Add(item);
             }
         };
-        return new Button { Content = Ui.Icon("\uE712", 16), Flyout = flyout };
+        var menu = new Button { Content = Ui.Icon("\uE712", 16), Flyout = flyout };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(menu, "HomeViewsMenu");
+        return menu;
     }
 
     private static IEnumerable<(string, Action, bool)> Actions(MainWindow window, FolderSession session)

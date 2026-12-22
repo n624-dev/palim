@@ -1,0 +1,264 @@
+using System.Windows.Automation;
+using Microsoft.Win32;
+using static Palim.Core.L;
+
+partial class Smoke
+{
+    static nint window;
+    static void Ui(string layout, string theme)
+    {
+        SetProcessDpiAwarenessContext(-4);
+        using var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        const string preference = "AppsUseLightTheme";
+        var previous = key.GetValue(preference);
+        try
+        {
+            key.SetValue(preference, theme == "light" ? 1 : 0);
+            NotifyThemeChange();
+            Seed();
+            JsonFiles.Write(Combine(Data, "ui.json"), new { Layout = layout });
+            Launch(true);
+            Activate();
+            Find("すべて一時停止");
+            Find("#HomeViewsMenu");
+            if (layout == "A") Find("＋ フォルダーを追加");
+            if (layout == "B") Find(null, ControlType.ListItem);
+            if (layout == "C") Find("状態");
+            Shot("home");
+
+            foreach (var link in new[] { "設定", "記録" })
+            {
+                Click(link);
+                Find("戻る");
+                Find(null, link == "設定" ? ControlType.ComboBox : ControlType.Edit);
+                Shot(link == "設定" ? "settings" : "records");
+                Click("戻る");
+            }
+            Menu("履歴", "folder-menu");
+            SelectFirst();
+            Shot("history");
+            Click("#HistoryViewMenu");
+            Find("現在と比較");
+            Shot("history-menu");
+            Click("現在と比較");
+            Find("メモ帳で2つとも開く");
+            Shot("compare");
+            Click("戻る");
+            Find("#HistoryViewMenu");
+            SelectFirst();
+            Click("変更前に戻す");
+            Find("退避して戻す");
+            Shot("history-review");
+            Click("やめる");
+            Click("戻る");
+
+            Menu("整合性を確認");
+            Find("問題はありません");
+            Shot("verified");
+            Click("閉じる");
+            Menu("一覧から外す");
+            Find("外す");
+            Shot("remove-confirm");
+            Click("やめる");
+            Menu("コピーするファイルを変更");
+            Find("この内容で保存");
+            Shot("edit");
+            Click("戻る");
+            File.Delete(Combine(Source, "keep.txt"));
+            Menu("ファイルを戻す");
+            Find("復元を終える");
+            Shot("restore");
+            Click("#RestoreViewMenu");
+            Find("表示中をすべて選ぶ");
+            Shot("restore-menu");
+            Click("表示中をすべて選ぶ");
+            Click("チェックしたファイルを確認");
+            Find("退避して戻す");
+            Shot("restore-review");
+            Click("退避して戻す");
+            Find("閉じる");
+            Expect(Combine(Source, "keep.txt"), "keep");
+            Shot("restored");
+            Click("閉じる");
+            Click("復元を終える");
+            Find("再開する");
+            Shot("resume");
+            Click("再開する");
+
+            Menu("スナップショット");
+            Find("今の状態を保存");
+            Shot("snapshots");
+            Click("今の状態を保存");
+            SelectFirst();
+            Find("戻す");
+            Shot("saved");
+            Click("#SnapshotViewMenu");
+            Find("削除する");
+            Shot("snapshot-menu");
+            Click("削除する");
+            Find("やめる");
+            Shot("delete-confirm");
+            Click("やめる");
+            File.WriteAllText(Combine(Source, "note.txt"), "different");
+            Expect(Combine(Copy, "note.txt"), "different");
+            Click("戻す");
+            Find("次へ");
+            Shot("snapshot-files");
+            Click("次へ");
+            Find("退避して戻す");
+            Shot("snapshot-review");
+            Click("退避して戻す");
+            Find("再開する");
+            Expect(Combine(Source, "note.txt"), "after");
+            Click("再開する");
+            Expect(Combine(Copy, "note.txt"), "after");
+
+            using (File.Open(Combine(Source, "busy.txt"), FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                Find("保留を見る");
+                Menu("保留を見る");
+                Find("閉じる");
+                Shot("pending");
+                Click("閉じる");
+            }
+            Expect(Combine(Copy, "busy.txt"), "");
+            Menu("コピー先を追加");
+            var other = Combine(Work, "other");
+            Fill("DestinationPath", other);
+            Find("この内容で始める");
+            Shot("destination");
+            Click("この内容で始める");
+            Find("すべて一時停止");
+            Expect(Combine(other, "note.txt"), "after");
+            File.WriteAllText(Combine(Source, "both.txt"), "both");
+            Expect(Combine(other, "both.txt"), "both");
+            Expect(Combine(Copy, "both.txt"), "both");
+            Shot("two-destinations");
+            Alive();
+            CloseApp();
+            TakeOver(other);
+        }
+        finally
+        {
+            if (previous == null) key.DeleteValue(preference, false);
+            else key.SetValue(preference, previous);
+            NotifyThemeChange();
+        }
+    }
+
+    static void TakeOver(string destination)
+    {
+        var marker = Combine(destination, PathSafety.MarkerName);
+        var owner = File.ReadAllText(marker);
+        var target = Directory.CreateDirectory(Combine(Work, "target")).FullName;
+        var conflict = Combine(target, "note.txt");
+        File.WriteAllText(conflict, "local");
+        Environment.SetEnvironmentVariable("PALIM_DATA", Combine(Work, "second"));
+        resident = Start(Combine(App, "Palim.exe"));
+        Activate();
+        Find("＋ フォルダーを追加");
+        Shot("welcome");
+        Click("＋ フォルダーを追加");
+        Fill("SourcePath", target);
+        Fill("DestinationPath", destination);
+        Find("バックアップを引き継ぐ");
+        Shot("takeover");
+        Click("バックアップを引き継ぐ");
+        Find("閉じる");
+        Shot("conflicts");
+        Click("閉じる");
+        Find("戻す");
+        Shot("missing-only");
+        Click("戻す");
+        Expect(Combine(target, "keep.txt"), "keep");
+        Expect(Combine(target, "both.txt"), "both");
+        Expect(conflict, "local");
+        Expect(Combine(destination, "note.txt"), "after");
+        Check(File.ReadAllText(marker) == owner, "Unexpected ownership change");
+        Find("バックアップを引き継ぐ");
+        File.Delete(conflict);
+        Click("バックアップを引き継ぐ");
+        Find("引き継ぐ");
+        Shot("confirm-takeover");
+        Click("引き継ぐ");
+        Find("すべて一時停止");
+        Expect(conflict, "after");
+        var profile = new FolderCatalog(Data).Folders.Single();
+        Check(File.ReadAllText(marker) != owner && JsonFiles.Read<BackupOwner>(marker).ProfileId == profile.Id,
+            "Ownership did not transfer");
+        File.WriteAllText(Combine(target, "next.txt"), "next");
+        Expect(Combine(destination, "next.txt"), "next");
+        Shot("adopted");
+    }
+
+    static void Activate()
+    {
+        Wait("main window", () =>
+        {
+            resident!.Refresh();
+            window = resident.MainWindowHandle;
+            return window != 0;
+        });
+        ShowWindow(window, 3);
+        SetForegroundWindow(window);
+    }
+
+    static AutomationElement Find(string? key, ControlType? type = null)
+    {
+        Condition match = key == null ? Condition.TrueCondition
+            : key.StartsWith('#') ? new PropertyCondition(AutomationElement.AutomationIdProperty, key[1..])
+            : new PropertyCondition(AutomationElement.NameProperty, T(key));
+        if (type != null) match = new AndCondition(match, new PropertyCondition(AutomationElement.ControlTypeProperty, type));
+        var enabled = new AndCondition(match, new PropertyCondition(AutomationElement.IsEnabledProperty, true));
+        AutomationElement? found = null;
+        var process = new PropertyCondition(AutomationElement.ProcessIdProperty, resident!.Id);
+        Wait("Missing control " + (key ?? type!.ProgrammaticName), () =>
+        {
+            try
+            {
+                // Flyouts can live under a separate top-level window.
+                foreach (AutomationElement root in AutomationElement.RootElement.FindAll(TreeScope.Children, process))
+                {
+                    found = root.FindFirst(TreeScope.Descendants, enabled);
+                    if (found != null) return true;
+                }
+            }
+            catch (ElementNotAvailableException) { }
+            return false;
+        }, 25);
+        return found!;
+    }
+
+    static void Click(string key, ControlType? type = null)
+    {
+        Log("Click " + key);
+        var element = Find(key, type);
+        if (element.TryGetCurrentPattern(InvokePattern.Pattern, out var invoke)) ((InvokePattern)invoke).Invoke();
+        else if (element.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var expand)) ((ExpandCollapsePattern)expand).Expand();
+        else ((SelectionItemPattern)element.GetCurrentPattern(SelectionItemPattern.Pattern)).Select();
+        Thread.Sleep(450);
+    }
+
+    static void SelectFirst() =>
+        ((SelectionItemPattern)Find(null, ControlType.ListItem).GetCurrentPattern(SelectionItemPattern.Pattern)).Select();
+
+    static void Fill(string field, string value) =>
+        ((ValuePattern)Find("#" + field).GetCurrentPattern(ValuePattern.Pattern)).SetValue(value);
+
+    static void Menu(string command, string? screenshot = null)
+    {
+        Click("#HomeViewsMenu");
+        Find(command, ControlType.MenuItem);
+        if (screenshot != null) Shot(screenshot);
+        Click(command, ControlType.MenuItem);
+    }
+
+    static void Shot(string name)
+    {
+        Thread.Sleep(350);
+        Alive();
+        GetWindowThreadProcessId(GetForegroundWindow(), out var pid);
+        Check(pid == resident!.Id, "Palim not in foreground");
+        Capture(window, name);
+    }
+}

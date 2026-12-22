@@ -20,6 +20,8 @@ internal static class FolderView
 
         var source = new TextBox { PlaceholderText = L.T(@"例: C:\Users\you\Documents\project"), IsReadOnly = editing || from != null, Text = (existing ?? from)?.Profile.SourceDirectory ?? "" };
         var destination = new TextBox { PlaceholderText = L.T("コピー先にする新しいフォルダー（OneDrive の中など）"), IsReadOnly = editing, Text = existing?.Profile.BackupDirectory ?? "" };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(source, "SourcePath");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(destination, "DestinationPath");
         var suggested = "";
         source.TextChanged += (_, _) =>
         {

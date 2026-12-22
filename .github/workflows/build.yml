@@ -7,8 +7,13 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
+    outputs:
+      packaged: ${{ steps.package.outcome }}
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-dotnet@v6.1.0
         with:
           dotnet-version: '10.0.x'
@@ -32,6 +37,87 @@ jobs:
           path: artifacts/release/
           retention-days: 14
       - uses: actions/upload-artifact@v7.0.2
+        id: package
         with:
           name: Palim-windows
           path: artifacts/app/
+      - name: Build Windows test driver
+        id: driver
+        run: dotnet build scripts/ci/Windows.csproj -c Release
+      - name: Download published x64 installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download v1.0.0 --repo $env:GITHUB_REPOSITORY --pattern palim-1.0.0-x64-Setup.exe --dir artifacts/old
+      - name: Upgrade installed 1.0.0 with two active backups
+        timeout-minutes: 12
+        run: dotnet run --no-build -c Release --project scripts/ci/Windows.csproj -- upgrade
+      - name: Resident CLI, locked file and long paths
+        if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
+        timeout-minutes: 8
+        run: dotnet run --no-build -c Release --project scripts/ci/Windows.csproj -- cli
+      - name: Resident backup through localhost UNC admin share
+        if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
+        timeout-minutes: 5
+        run: dotnet run --no-build -c Release --project scripts/ci/Windows.csproj -- unc
+      - name: MCP JSON-RPC permissions
+        if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
+        timeout-minutes: 8
+        run: |
+          $failed = @()
+          foreach ($level in 'ReadOnly', 'Write', 'Execute') {
+            dotnet run --no-build -c Release --project scripts/ci/Windows.csproj -- mcp $level
+            if ($LASTEXITCODE) { $failed += $level }
+          }
+          if ($failed) { throw "MCP failed for $failed" }
+      - name: Load icons and capture notification area
+        if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
+        timeout-minutes: 6
+        run: dotnet run --no-build -c Release --project scripts/ci/Windows.csproj -- tray
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: Windows-checks
+          path: artifacts/checks/
+          retention-days: 14
+
+  ui:
+    needs: windows
+    if: ${{ !cancelled() && needs.windows.outputs.packaged == 'success' }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [ja, en]
+        theme: [light, dark]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/download-artifact@v5
+        with:
+          name: Palim-windows
+          path: artifacts/app
+      - name: Build UI Automation driver
+        id: driver
+        run: dotnet build scripts/ci/Windows.csproj -c Release
+      - name: Exercise layout A and restore workflows
+        if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
+        timeout-minutes: 8
+        run: dotnet run --no-build -c Release --project scripts/ci/Windows.csproj -- ui ${{ matrix.language }} A ${{ matrix.theme }}
+      - name: Exercise layout B and restore workflows
+        if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
+        timeout-minutes: 8
+        run: dotnet run --no-build -c Release --project scripts/ci/Windows.csproj -- ui ${{ matrix.language }} B ${{ matrix.theme }}
+      - name: Exercise layout C and restore workflows
+        if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
+        timeout-minutes: 8
+        run: dotnet run --no-build -c Release --project scripts/ci/Windows.csproj -- ui ${{ matrix.language }} C ${{ matrix.theme }}
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: UI-${{ matrix.language }}-${{ matrix.theme }}
+          path: artifacts/checks/
+          retention-days: 14
