@@ -109,7 +109,7 @@ var tests = new (string Name, Func<Task> Run)[]
         await using var reopened = new FolderSession(catalog, profile);
         var current = reopened.Engine;
         var preview = await current.PreviewRetentionAsync(catalog.Retention);
-        True(preview.CurrentBytes > 1 && preview.DeleteCount == 0);
+        True(preview.CurrentBytes > 1 && preview.DeleteCount > 0);
         True(current.GetPreservedPath(entry) != null);
         await current.ApplyRestoreAsync(plan);
         await current.CompleteRestoreAsync();
@@ -1677,6 +1677,104 @@ var tests = new (string Name, Func<Task> Run)[]
             Equal("keep", File.ReadAllText(external));
             Equal(saved.Id, (await reopened.Engine.ListSnapshotsAsync()).Single().Id);
         }
+    }),
+    ("Integrity reports a lost recovery folder but remembers retention purges", async () =>
+    {
+        var (catalog, source, backup, marker) = TakeoverFolders(root);
+        File.Delete(marker);
+        var profile = catalog.Propose(source, backup, new());
+        catalog.Add(profile);
+        File.WriteAllText(Path.Combine(source, "a"), "one");
+        await using (var session = new FolderSession(catalog, profile))
+        {
+            var engine = session.Engine;
+            await engine.InitializeAsync();
+            var entry = (await engine.ReadHistoryAsync()).Single();
+            Directory.Delete(Path.GetDirectoryName(engine.GetPreservedPath(entry)!)!, true);
+            Equal(new IntegrityProblem("a", IntegrityProblemKind.Missing, entry),
+                (await engine.VerifyIntegrityAsync()).Problems.Single());
+            await engine.ResumeAsync();
+            File.WriteAllText(Path.Combine(source, "a"), "second");
+            await engine.SyncAsync();
+            Equal(2, (await engine.VerifyIntegrityAsync()).HistoryCount);
+            catalog.SetRetention(new(null, 0));
+        }
+        await using (var purge = new FolderSession(catalog, profile))
+            Equal(0L, (await purge.Engine.PreviewRetentionAsync(catalog.Retention)).CurrentBytes);
+        await using var reopened = new FolderSession(catalog, profile);
+        var report = await reopened.Engine.VerifyIntegrityAsync();
+        Equal(1, report.HistoryCount);
+        Equal(1, report.MissingCount);
+    }),
+    ("Takeover filters both preview and restore", async () =>
+    {
+        var (catalog, source, backup, _) = TakeoverFolders(root);
+        Directory.CreateDirectory(Path.Combine(backup, ".ssh"));
+        File.WriteAllText(Path.Combine(backup, ".ssh", "a"), "x");
+        File.WriteAllText(Path.Combine(backup, ".gitignore"), "*.log\n");
+        foreach (var name in new[] { "a.tmp", "a.log", "a.bin", "a.txt" })
+            File.WriteAllText(Path.Combine(backup, name), "x");
+        File.WriteAllText(Path.Combine(backup, "big.txt"), "large");
+        var filter = new FileFilter
+        {
+            ExcludedFolders = FileFilter.DefaultExcludedFolders, EnabledPresets = ["temporary"],
+            Mode = FilterMode.Exclude, Extensions = [".bin"], MaxFileSizeBytes = 3, UseGitIgnore = true
+        };
+        var plan = await catalog.PreviewTakeoverAsync(source, backup, filter);
+        Equal("a.txt", plan.ToRestore.Single());
+        True(await catalog.ApplyTakeoverAsync(plan, true) != null);
+        Equal(Path.Combine(source, "a.txt"), Directory.GetFileSystemEntries(source).Single());
+        True(File.Exists(Path.Combine(backup, ".ssh", "a")));
+    }),
+    ("Takeover rejects hard links even after preview", async () =>
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var (catalog, source, backup, _) = TakeoverFolders(root);
+        var path = Path.Combine(backup, "a");
+        File.WriteAllText(path, "x");
+        var plan = await catalog.PreviewTakeoverAsync(source, backup, new());
+        True(Native.CreateHardLinkW(Path.Combine(source, "b"), path, IntPtr.Zero));
+        await Throws(() => catalog.PreviewTakeoverAsync(source, backup, new()));
+        await Throws(() => catalog.ApplyTakeoverAsync(plan, true));
+        False(File.Exists(Path.Combine(source, "a")));
+    }),
+    ("Gitignore handles character classes, ranges and negation", () =>
+    {
+        using var f = new Fixture(root);
+        f.Write(".gitignore", "[Ss]kip\n*-[0-9].txt\nx[!a]\n!keep-[3].txt\n");
+        foreach (var name in new[] { "Skip", "a-5.txt", "xb", "a-b.txt", "xa", "keep-3.txt" })
+            f.Write(name, "x");
+        var scan = SourceSummary.Read(f.Profile.SourceDirectory, new() { UseGitIgnore = true });
+        True(scan.Excluded.ToHashSet().SetEquals(["Skip", "a-5.txt", "xb"]));
+        return Task.CompletedTask;
+    }),
+    ("Retention preview counts protected restore data without purging it", async () =>
+    {
+        using var f = new Fixture(root);
+        f.Write("a", "x");
+        await f.Engine.InitializeAsync();
+        var before = await f.Engine.PreviewRetentionAsync(new(null, 0));
+        True(before.DeleteCount > 0 && before.CurrentBytes == before.DeleteBytes);
+        await f.Engine.BeginRestoreAsync();
+        Equal(before, await f.Engine.PreviewRetentionAsync(new(null, 0)));
+    }),
+    ("Snapshot listing isolates damage and blocks collection", async () =>
+    {
+        using var f = new Fixture(root);
+        f.Write("a", "first");
+        var good = await f.Engine.CreateSnapshotAsync();
+        f.Write("a", "second");
+        var bad = await f.Engine.CreateSnapshotAsync();
+        var store = f.Engine.SnapshotDirectory;
+        var filename = bad.Id + ".json";
+        File.WriteAllText(Path.Combine(store, "manifests", filename), "{");
+        Equal(good.Id, (await f.Engine.ListSnapshotsAsync()).Single().Id);
+        var report = await f.Engine.ListSnapshotsWithDiagnosticsAsync();
+        Equal(filename, report.DamagedManifests.Single());
+        Equal(good.Id, report.Snapshots.Single().Id);
+        await Throws(() => f.Engine.DeleteSnapshotAsync(good.Id));
+        Equal(2, Directory.GetFiles(Path.Combine(store, "manifests")).Length);
+        Equal(2, Directory.GetFiles(Path.Combine(store, "blobs")).Length);
     })
 };
 

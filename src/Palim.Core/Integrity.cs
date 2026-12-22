@@ -35,9 +35,8 @@ public sealed partial class BackupEngine
             foreach (var entry in ReadJournal(token))
             {
                 if (entry == null || (entry.PreservedPath == null) != (entry.PreservedHash == null)) complete = false;
-                // A recovery folder removed as a whole has expired; that is not damage.
-                else if (entry.PreservedPath != null && Directory.Exists(Path.Combine(profile.RecoveryDirectory,
-                    entry.PreservedPath.Split(['/', '\\'], 2)[0]))) history.Add(entry);
+                else if (entry.PreservedPath != null && !state.PurgedRecoveryFolders.Contains(
+                    entry.PreservedPath.Split(['/', '\\'], 2)[0])) history.Add(entry);
             }
         }
         catch (Exception error) when (IsReadError(error)) { complete = false; }

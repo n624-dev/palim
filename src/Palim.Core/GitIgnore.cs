@@ -3,7 +3,7 @@ using System.IO.Enumeration;
 namespace Palim.Core;
 
 // Rules are relative to the directory containing each .gitignore, in file order.
-internal sealed class GitIgnore
+internal sealed partial class GitIgnore
 {
     private sealed record Rule(string[] Parts, bool Anchored, bool DirectoryOnly, bool Negated);
     private readonly Dictionary<string, List<Rule>> rules = new(StringComparer.OrdinalIgnoreCase);
@@ -55,7 +55,7 @@ internal sealed class GitIgnore
     }
 
     private static bool MatchesName(string pattern, string name) =>
-        FileSystemName.MatchesSimpleExpression(pattern, name, ignoreCase: true);
+        pattern.Contains('[') ? MatchesClasses(pattern, name) : FileSystemName.MatchesSimpleExpression(pattern, name, ignoreCase: true);
 
     // A whole ** component consumes zero or more directories. A trailing /** needs a child.
     private static bool Matches(string[] pattern, string[] path)

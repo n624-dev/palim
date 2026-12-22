@@ -43,19 +43,47 @@ public sealed partial class BackupEngine
             var profiles = catalog.Profiles;
             var remove = new List<string>();
             PlanRetention(settings, now, remove, token);
-            foreach (var path in remove)
+            var previous = state.PurgedRecoveryFolders.Count;
+            try
             {
-                token.ThrowIfCancellationRequested();
-                if (catalog.Retention != settings || catalog.Profiles != profiles) break;
-                RemoveStage(path);
-                // A locked older version must not cost the user a newer one.
-                if (Directory.Exists(path)) break;
+                foreach (var path in remove)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (catalog.Retention != settings || catalog.Profiles != profiles) break;
+                    PurgeRecovery(path);
+                    state.PurgedRecoveryFolders.Add(Path.GetFileName(path));
+                }
+            }
+            finally
+            {
+                if (state.PurgedRecoveryFolders.Count != previous) Save();
             }
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
         {
             // An incomplete inventory cannot justify evicting anything. Retry next day.
         }
+    }
+
+    // Require a successful top-level delete. Best-effort stage cleanup alone cannot
+    // distinguish a completed purge from a missing or inaccessible directory.
+    private static void PurgeRecovery(string folder)
+    {
+        if ((File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0)
+            throw new SafetyException(L.F($"リンクは対象にできません: {folder}"));
+        PathSafety.EnsureNoLinks(folder);
+        foreach (var path in Directory.EnumerateFileSystemEntries(folder))
+        {
+            var attributes = File.GetAttributes(path);
+            if ((attributes & FileAttributes.ReparsePoint) != 0) continue;
+            if ((attributes & FileAttributes.Directory) != 0) RemoveStage(path);
+            else
+            {
+                PathSafety.EnsureSingleLinkForWrite(path);
+                File.Delete(path);
+            }
+        }
+        Directory.Delete(folder);
     }
 
     private RetentionPreview PlanRetention(RetentionSettings settings, DateTimeOffset now, List<string> remove,
@@ -85,7 +113,6 @@ public sealed partial class BackupEngine
 
         var total = folders.Sum(f => f.Bytes);
         var remaining = total;
-        if (state.Mode == BackupMode.Restoring) return new(total, 0, 0);
         var cutoff = settings.Days is int days ? now.AddDays(-days) : (DateTimeOffset?)null;
         foreach (var folder in folders.OrderBy(f => f.Time).ThenBy(f => f.Path, StringComparer.Ordinal))
         {

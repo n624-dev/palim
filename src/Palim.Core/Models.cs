@@ -50,6 +50,7 @@ public sealed class BackupState
     public string? Notice { get; set; }
     public Dictionary<string, FileRecord> Files { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public List<string> Directories { get; set; } = [];
+    public HashSet<string> PurgedRecoveryFolders { get; set; } = [];
 }
 
 public sealed record PendingFile(string RelativePath, string Reason, DateTimeOffset SinceUtc);

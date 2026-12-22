@@ -39,6 +39,7 @@ public sealed record FileInventory(IReadOnlyDictionary<string, SnapshotFile> Fil
             try
             {
                 var path = PathSafety.Resolve(root, relative);
+                if (destination) PathSafety.EnsureSingleLinkForWrite(path);
                 if (excluded) continue;
                 using var input = OpenStable(path);
                 if (scan.TooLarge(relative, input.Length)) continue;
