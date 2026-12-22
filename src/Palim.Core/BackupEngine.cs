@@ -18,10 +18,13 @@ public sealed partial class BackupEngine : IDisposable
     public event Action<string>? Message;
     public event Action<CopyProgress?>? Progress;
 
-    public BackupEngine(BackupProfile profile)
+    public BackupEngine(BackupProfile profile) : this(profile, null) { }
+
+    internal BackupEngine(BackupProfile profile, FolderCatalog? catalog)
     {
         PathSafety.Validate(profile);
         this.profile = profile;
+        this.catalog = catalog;
         Directory.CreateDirectory(profile.StateDirectory);
         statePath = Path.Combine(profile.StateDirectory, "state.json");
         var lockPath = Path.Combine(profile.StateDirectory, "application.lock");
@@ -63,6 +66,7 @@ public sealed partial class BackupEngine : IDisposable
             if (state.Mode == BackupMode.Running) { state.Mode = BackupMode.Stopped; Save(); }
             UpdateStatus();
             PurgeCopyStages();
+            CheckRetention(default);
         }
         catch { processLock.Dispose(); throw; }
     }
@@ -212,6 +216,7 @@ public sealed partial class BackupEngine : IDisposable
         {
             if (state.Mode != BackupMode.Running) throw new SafetyException(L.T("自動コピーは開始されていません。"));
             ValidateRoots(true);
+            CheckRetention(token);
             Progress?.Invoke(new CopyProgress(0, 0, null));
             var held = new PendingSet(state.PendingFiles);
             var inventory = FileInventory.Read(profile.SourceDirectory, token, profile.Filter, held);
@@ -549,7 +554,7 @@ public sealed partial class BackupEngine : IDisposable
     private string NewRecoveryFolder(string purpose)
     {
         PathSafety.EnsureNoLinks(profile.RecoveryDirectory);
-        var folder = Path.Combine(profile.RecoveryDirectory, purpose + "-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N"));
+        var folder = Path.Combine(profile.RecoveryDirectory, purpose + "-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);
         return folder;
     }

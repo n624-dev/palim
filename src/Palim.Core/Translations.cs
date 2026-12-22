@@ -4,6 +4,7 @@ public static class Translations
 {
     public static readonly IReadOnlyDictionary<string, string> English = new Dictionary<string, string>(StringComparer.Ordinal)
     {
+        ["退避データの保持期間または容量の上限が不正です。"] = "Invalid retention period or size limit for preserved data.",
         ["アクセスが拒否されました。"] = "Access denied.",
         ["ファイルが使用中です。"] = "File in use.",
         ["保留中"] = "Pending",
