@@ -65,3 +65,9 @@ See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) (Japanese).
 ## License
 
 [MIT](LICENSE)
+
+## CLI and MCP
+
+Run `palim-cli list --json` beside Palim.exe to find folder IDs. Use `status` for all folders or pass an ID to `pending`, `history`, `backup`, `pause`, `resume` or `verify`. Copy a non-null `PreservedPath` from history for `diff ID "PreservedPath"` or `restore ID "PreservedPath" --yes`. Restore preserves the current file and leaves copying paused. With the app closed, `resume` runs once and remembers the next resident start. Both modes honor `PALIM_DATA`.
+
+`palim-cli mcp` speaks MCP 2025-11-25 over stdio. ReadOnly allows status, history, preserved text up to 256 KiB and diffs against current files. Write adds backup, pause, resume and verify. Execute adds restore with `yes: true`. Only connect trusted clients.

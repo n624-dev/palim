@@ -19,7 +19,10 @@ foreach ($arch in 'x64', 'arm64') {
     dotnet publish (Join-Path $root 'src/Palim.App/Palim.App.csproj') --configuration Release --runtime "win-$arch" --self-contained true `
         "-p:Platform=$(if ($arch -eq 'arm64') { 'ARM64' } else { 'x64' })" -p:Version=$Version -p:FileVersion=$fileVersion -p:DebugType=None -p:DebugSymbols=false --output $payload
     if ($LASTEXITCODE -ne 0) { throw "Publish failed for $arch." }
-    foreach ($required in 'Palim.exe', 'coreclr.dll', 'Microsoft.ui.xaml.dll', 'Palim.pri', 'App.xbf', 'app.ico') {
+    dotnet publish (Join-Path $root 'src/Palim.Cli/Palim.Cli.csproj') --configuration Release --runtime "win-$arch" --self-contained true `
+        -p:Version=$Version -p:FileVersion=$fileVersion -p:DebugType=None -p:DebugSymbols=false --output $payload
+    if ($LASTEXITCODE -ne 0) { throw "CLI publish failed for $arch." }
+    foreach ($required in 'Palim.exe', 'palim-cli.exe', 'coreclr.dll', 'Microsoft.ui.xaml.dll', 'Palim.pri', 'App.xbf', 'app.ico') {
         if (-not (Test-Path -LiteralPath (Join-Path $payload $required))) { throw "The $arch payload is missing $required." }
     }
     # Notices for the bundled .NET runtime and the installer engine.

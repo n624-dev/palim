@@ -51,6 +51,7 @@ Assert ((Startup) -eq (Command $first)) 'Startup was not moved to the installed 
 
 # Reinstall over a running app.
 $running = Start-Resident $first
+Run "$first\palim-cli.exe" @('status', '--json')
 Install $first
 Assert ($running.WaitForExit(10000)) 'Reinstall did not close the running app.'
 
