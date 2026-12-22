@@ -14,6 +14,13 @@ A Windows tray app that copies your working folders to another folder, such as o
 - **Restoring keeps what you had.** Automatic copying stops, and the current files are saved aside before the ones you pick are restored.
 - **No silent overwrites.** If the copy was changed elsewhere, Palim stops and tells you.
 - Multiple folders, tray residency, and optional start with Windows.
+- **Go back to an older version.** Content that gets overwritten is also saved on this PC; History lists it, compares it line by line and restores it.
+- **Snapshots.** Save the source as it is at one time and restore selected files later.
+- **Integrity check and mass change detection.** Find missing or damaged copies. When many files change at once, copying stops and asks you first.
+- **Exclusions:** presets, a file size limit and `.gitignore`.
+- **More destinations and takeover.** Copy one source to several places, or take over an existing destination from a new PC.
+- A file another program holds open is listed as pending while the others keep copying.
+- The tray icon shows the state: up to date, copying, paused, or needs attention.
 
 The interface is Japanese on Japanese Windows and English otherwise.
 
