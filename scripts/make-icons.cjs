@@ -26,7 +26,7 @@ const marks = {
 };
 function mark(name) {
   if (!name) return '';
-  const [colour, glyph] = marks[name], r = 12, at = 48.5;
+  const [colour, glyph] = marks[name], r = 15, at = 46;
   return `<circle cx="${at}" cy="${at}" r="${r}" fill="${colour}" stroke="#fff" stroke-width="3"/><g transform="translate(${at} ${at}) scale(${r / 10})">${glyph}</g>`;
 }
 const svg = (name, size, shown = size) =>
