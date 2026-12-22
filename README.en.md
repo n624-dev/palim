@@ -53,7 +53,7 @@ Closing the window leaves Palim in the tray; right-click the tray icon to exit. 
 - Not every save is guaranteed to become a cloud version; retention depends on your sync service's settings.
 - Symbolic links and junctions are not supported.
 - Palim preserves file contents, not permissions or a point-in-time snapshot of a whole folder.
-- Previous versions are also saved on this PC and are never deleted automatically, so they take up more space over time.
+- Palim also saves previous versions on this PC. New installations automatically delete these local copies after 90 days. Existing installations keep them indefinitely unless you change the setting.
 - There is no warranty. Keep another copy of anything important.
 
 Settings and saved versions are in `%LOCALAPPDATA%\Palim`. Uninstalling keeps them and the copies. Palim itself sends nothing over the network; your sync service does the upload.

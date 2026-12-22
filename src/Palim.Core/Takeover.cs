@@ -76,7 +76,7 @@ public sealed partial class FolderCatalog
         var destination = profile.BackupDirectory;
         var owner = new BackupOwner(profile.Id, PathSafety.DirectoryIdentity(source), PathSafety.DirectoryIdentity(destination));
         var (old, hash) = ReadOwner(Path.Combine(destination, PathSafety.MarkerName));
-        var inventory = FileInventory.Read(destination, token, null, new PendingSet([]), destination: true);
+        var inventory = FileInventory.Read(destination, token, profile.Filter, new PendingSet([]), destination: true);
         if (inventory.PendingFiles.Count != 0)
             throw new SafetyException(L.T("コピー先をすべて読み取れないため、引き継ぎを中止しました。"));
         var restore = new List<string>();
@@ -165,7 +165,9 @@ public sealed partial class FolderCatalog
     {
         var target = PathSafety.Resolve(profile.SourceDirectory, file.RelativePath);
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-        using var input = FileInventory.OpenStable(PathSafety.Resolve(profile.BackupDirectory, file.RelativePath));
+        var path = PathSafety.Resolve(profile.BackupDirectory, file.RelativePath);
+        PathSafety.EnsureSingleLinkForWrite(path);
+        using var input = FileInventory.OpenStable(path);
         var stage = Path.Combine(profile.SourceDirectory, $"{StagePrefix}{Guid.NewGuid():N}.tmp");
         using (var output = new FileStream(stage, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
         {

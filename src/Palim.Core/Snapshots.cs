@@ -4,6 +4,8 @@ namespace Palim.Core;
 
 public sealed record FolderSnapshot(string Id, DateTimeOffset CreatedUtc, IReadOnlyList<SnapshotFile> Files);
 
+public sealed record SnapshotList(IReadOnlyList<FolderSnapshot> Snapshots, IReadOnlyList<string> DamagedManifests);
+
 public sealed partial class FolderCatalog
 {
     internal static void ValidateSnapshotLocation(BackupProfile profile, IReadOnlyList<BackupProfile> others, bool local = false)
@@ -78,7 +80,11 @@ public sealed partial class BackupEngine
     }, token);
 
     public Task<IReadOnlyList<FolderSnapshot>> ListSnapshotsAsync(CancellationToken token = default) =>
-        WithSnapshots<IReadOnlyList<FolderSnapshot>>(store => store.List(token), token);
+        WithSnapshots(store => store.List(token).Snapshots, token);
+
+    /// <summary>DamagedManifests contains filenames, including the extension.</summary>
+    public Task<SnapshotList> ListSnapshotsWithDiagnosticsAsync(CancellationToken token = default) =>
+        WithSnapshots(store => store.List(token), token);
 
     public Task DeleteSnapshotAsync(string id, CancellationToken token = default) =>
         WithSnapshots(store => store.Delete(id, token), token);
@@ -124,18 +130,28 @@ internal sealed class SnapshotStore(BackupProfile profile)
         return new FolderSnapshot(id, manifest.CreatedUtc, manifest.Files);
     }
 
-    internal FolderSnapshot[] List(CancellationToken token)
+    internal SnapshotList List(CancellationToken token)
     {
         var directory = Manifests;
-        if (!Directory.Exists(directory) && !File.Exists(directory)) return [];
+        if (!Directory.Exists(directory) && !File.Exists(directory)) return new([], []);
+        var damaged = new List<string>();
         var snapshots = new List<FolderSnapshot>();
         foreach (var path in Directory.EnumerateFileSystemEntries(directory))
         {
             token.ThrowIfCancellationRequested();
-            if (Path.GetExtension(path) != ".json") throw Invalid();
-            snapshots.Add(Read(Path.GetFileNameWithoutExtension(path)));
+            try
+            {
+                if (Path.GetExtension(path) != ".json") throw Invalid();
+                PathSafety.EnsureSingleLinkForWrite(path);
+                snapshots.Add(Read(Path.GetFileNameWithoutExtension(path)));
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException
+                or System.ComponentModel.Win32Exception or ArgumentException or JsonException)
+            {
+                damaged.Add(Path.GetFileName(path));
+            }
         }
-        return snapshots.OrderByDescending(s => s.CreatedUtc).ToArray();
+        return new(snapshots.OrderByDescending(s => s.CreatedUtc).ToArray(), damaged);
     }
 
     internal FolderSnapshot Save(SnapshotFile[] files, string identity, CancellationToken token)
@@ -176,7 +192,8 @@ internal sealed class SnapshotStore(BackupProfile profile)
     {
         // Finish reading every manifest before removing anything. Only collect blobs owned
         // by the deleted snapshot, never unrelated files in a user-selected directory.
-        var snapshots = List(token);
+        var (snapshots, damaged) = List(token);
+        if (damaged.Count != 0) throw Invalid();
         var removed = snapshots.SingleOrDefault(s => s.Id == id) ?? throw Invalid();
         var keep = snapshots.Where(s => s.Id != id).SelectMany(s => s.Files).Select(f => f.Hash).ToHashSet();
         var garbage = new List<string>();
