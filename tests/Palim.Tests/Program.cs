@@ -7,6 +7,112 @@ Directory.CreateDirectory(root);
 var failures = new List<string>();
 var tests = new (string Name, Func<Task> Run)[]
 {
+    ("Copy stages are temporary and startup cleanup is confined to direct stages", async () =>
+    {
+        using var fixture = new Fixture(root);
+        fixture.Write("docs/a.txt", "first");
+        await fixture.Engine.InitializeAsync();
+        await fixture.Engine.ResumeAsync();
+        fixture.Write("docs/a.txt", "second");
+        await fixture.Engine.SyncAsync();
+        var recovery = fixture.Profile.RecoveryDirectory;
+        False(Directory.EnumerateDirectories(recovery, "copy-stage-*").Any());
+        var old = Directory.CreateDirectory(Path.Combine(recovery, "copy-stage-old", "docs"));
+        File.WriteAllText(Path.Combine(old.FullName, "a.txt"), "temporary");
+        var nested = Directory.CreateDirectory(Path.Combine(recovery, "restore-stage-old", "copy-stage-old"));
+        var other = Directory.CreateDirectory(Path.Combine(recovery, "copy-stage"));
+        var file = Path.Combine(recovery, "copy-stage-file");
+        File.WriteAllText(file, "keep");
+        if (!OperatingSystem.IsWindows())
+        {
+            Directory.CreateSymbolicLink(Path.Combine(recovery, "copy-stage-link"), fixture.Profile.SourceDirectory);
+            Directory.CreateSymbolicLink(Path.Combine(old.FullName, "link"), fixture.Profile.SourceDirectory);
+        }
+        fixture.Reopen();
+        False(File.Exists(Path.Combine(old.FullName, "a.txt")));
+        True(Directory.Exists(nested.FullName) && Directory.Exists(other.FullName) && File.Exists(file));
+        Equal("second", fixture.ReadSource("docs/a.txt"));
+        if (OperatingSystem.IsWindows()) False(Directory.Exists(old.Parent!.FullName));
+    }),
+    ("History tracks transitions, tolerates torn lines and restores a verified previous version", async () =>
+    {
+        using var fixture = new Fixture(root);
+        const string name = "docs/a.txt";
+        fixture.Write(name, "first");
+        await fixture.Engine.InitializeAsync();
+        await fixture.Engine.ResumeAsync();
+        fixture.Write(name, "second");
+        fixture.Write("b.txt", "other");
+        await fixture.Engine.SyncAsync();
+        var entries = await fixture.Engine.ReadHistoryAsync("DOCS/a.txt");
+        Equal(2, entries.Count);
+        Equal(HistoryKind.Added, entries[1].Kind);
+        var update = entries[0];
+        Equal(HistoryKind.Updated, update.Kind);
+        Equal(6L, update.Length);
+        Equal(entries[1].Hash, update.PreservedHash);
+        var path = fixture.Engine.GetPreservedPath(update)!;
+        Equal("first", File.ReadAllText(path));
+        False(Path.IsPathRooted(update.PreservedPath));
+        File.AppendAllText(Path.Combine(fixture.Profile.StateDirectory, "history.jsonl"), "{\"TimeUtc\":");
+        File.Delete(fixture.Source(name));
+        await fixture.Engine.SyncAsync();
+        await fixture.Engine.SyncAsync();
+        fixture.Reopen();
+        entries = await fixture.Engine.ReadHistoryAsync(name);
+        Equal(3, entries.Count);
+        Equal(HistoryKind.DeletedAtSource, entries[0].Kind);
+        fixture.Write(name, "local");
+        await fixture.Engine.BeginRestoreAsync();
+        File.WriteAllText(path, "tampered");
+        await Throws(() => fixture.Engine.PrepareHistoryRestoreAsync(update));
+        File.WriteAllText(path, "first");
+        var plan = await fixture.Engine.PrepareHistoryRestoreAsync(update);
+        fixture.Write(name, "changed");
+        await Throws(() => fixture.Engine.ApplyRestoreAsync(plan));
+        await fixture.Engine.ApplyRestoreAsync(await fixture.Engine.PrepareHistoryRestoreAsync(update));
+        Equal("first", fixture.ReadSource(name));
+        var restored = (await fixture.Engine.ReadHistoryAsync(name))[0];
+        Equal(HistoryKind.Restored, restored.Kind);
+        Equal("changed", File.ReadAllText(fixture.Engine.GetPreservedPath(restored)!));
+        await fixture.Engine.CompleteRestoreAsync();
+        fixture.WriteBackup(name, "external");
+        await fixture.Engine.PreserveDestinationAndReconcileAsync();
+        var latest = (await fixture.Engine.ReadHistoryAsync())[0];
+        Equal(HistoryKind.Reconciled, latest.Kind);
+        Equal("external", File.ReadAllText(fixture.Engine.GetPreservedPath(latest)!));
+        File.Delete(path);
+        True(fixture.Engine.GetPreservedPath(update) == null);
+        Equal(5, (await fixture.Engine.ReadHistoryAsync(name)).Count);
+    }),
+    ("Missing history imports dated recovery files once and refuses unsafe paths", async () =>
+    {
+        using var fixture = new Fixture(root);
+        fixture.Write("a.txt", "old");
+        await fixture.Engine.InitializeAsync();
+        await fixture.Engine.ResumeAsync();
+        fixture.Write("a.txt", "new");
+        await fixture.Engine.SyncAsync();
+        File.Delete(Path.Combine(fixture.Profile.StateDirectory, "history.jsonl"));
+        var folder = Directory.EnumerateDirectories(fixture.Profile.RecoveryDirectory, "backup-before-update-*").Single();
+        Directory.Move(folder, Path.Combine(fixture.Profile.RecoveryDirectory, "backup-before-update-20200102-030405-" + Guid.NewGuid().ToString("N")));
+        fixture.Reopen();
+        var entries = await fixture.Engine.ReadHistoryAsync();
+        Equal(2, entries.Count);
+        var entry = entries.Single(e => e.Kind == HistoryKind.Updated);
+        Equal(new DateTimeOffset(2020, 1, 2, 3, 4, 5, TimeSpan.Zero), entry.TimeUtc);
+        var path = fixture.Engine.GetPreservedPath(entry)!;
+        Equal("old", File.ReadAllText(path));
+        var escape = entry with { RelativePath = "../a.txt", PreservedPath = Path.Combine(Path.GetDirectoryName(entry.PreservedPath!)!, "..", "a.txt") };
+        ThrowsSync(() => fixture.Engine.GetPreservedPath(escape));
+        if (!OperatingSystem.IsWindows())
+        {
+            File.Delete(path);
+            File.CreateSymbolicLink(path, fixture.Source("a.txt"));
+            ThrowsSync(() => fixture.Engine.GetPreservedPath(entry));
+        }
+        Equal(2, (await fixture.Engine.ReadHistoryAsync()).Count);
+    }),
     ("Every text shown to the user has an English translation with the same values", () =>
     {
         static string Source([System.Runtime.CompilerServices.CallerFilePath] string path = "") => path;
@@ -495,6 +601,11 @@ var tests = new (string Name, Func<Task> Run)[]
         await process.WaitForExitAsync();
         Equal(0, process.ExitCode);
         ThrowsSync(() => PathSafety.Validate(fixture.Profile with { BackupDirectory = alias }));
+        Directory.CreateDirectory(fixture.Profile.RecoveryDirectory);
+        var stage = Path.Combine(fixture.Profile.RecoveryDirectory, "copy-stage-alias");
+        Directory.Move(alias, stage);
+        fixture.Reopen();
+        True(Directory.Exists(stage));
         Equal("keep", fixture.ReadSource("x.txt"));
     }),
     ("Hardlinked destination cannot overwrite its external alias", async () =>

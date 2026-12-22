@@ -8,6 +8,7 @@ public static class Translations
         ["ファイルが使用中です。"] = "File in use.",
         ["保留中"] = "Pending",
         ["{0} 件のファイルのコピーを保留しています。"] = "{0} files pending copy.",
+        ["退避した履歴ファイルが見つかりません。"] = "The preserved history file is unavailable.",
         // Home
         ["バックアップするフォルダーを追加しましょう"] = "Add a folder to back up",
         ["＋ フォルダーを追加"] = "+ Add folder",
