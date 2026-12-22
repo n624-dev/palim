@@ -50,7 +50,7 @@ public sealed partial class FolderCatalog
                 SetRetention(new RetentionSettings(existing ? null : 90));
             }
             else data.Retention.Validate();
-            profiles = [.. data.Folders, .. data.Removed];
+            RefreshProfiles();
             return;
         }
         var legacy = File.Exists(old);
@@ -80,26 +80,22 @@ public sealed partial class FolderCatalog
     {
         source = PathSafety.Normalize(source);
         destination = PathSafety.Normalize(destination);
-        var earlier = data.Removed.FirstOrDefault(p => Same(p.SourceDirectory, source) && Same(p.BackupDirectory, destination));
-        var id = (reuse ? earlier?.Id : null) ?? Guid.NewGuid().ToString("N");
-        var profile = new BackupProfile
+        var earlier = reuse ? data.Removed.FirstOrDefault(p => Same(PathSafety.Normalize(p.SourceDirectory), source)
+            && Same(PathSafety.Normalize(p.BackupDirectory), destination)) : null;
+        var id = earlier?.Id ?? Guid.NewGuid().ToString("N");
+        var profile = earlier != null ? earlier with { Filter = filter } : new BackupProfile
         {
             Id = id, SourceDirectory = source, BackupDirectory = destination, Filter = filter,
             StateDirectory = Path.Combine(AppDirectory, "profiles", id, "state"),
             RecoveryDirectory = Path.Combine(AppDirectory, "profiles", id, "recovery")
         };
-        PathSafety.Validate(profile);
-        foreach (var other in data.Folders)
-        {
-            string[] mine = [source, destination], theirs = [other.SourceDirectory, other.BackupDirectory];
-            if (mine.Any(a => theirs.Any(b => PathSafety.Within(a, b) || PathSafety.Within(b, a))))
-                throw new SafetyException(L.F($"ほかのバックアップと重なっています: {other.SourceDirectory}"));
-        }
+        ValidatePair(profile);
         return profile;
     }
 
     public void Add(BackupProfile profile)
     {
+        ValidatePair(profile);
         data.Removed.RemoveAll(p => p.Id == profile.Id);
         data.Folders.Add(profile);
         Save();
@@ -109,6 +105,10 @@ public sealed partial class FolderCatalog
     {
         var index = data.Folders.FindIndex(p => p.Id == profile.Id);
         if (index < 0) throw new SafetyException(L.T("一覧にないフォルダーです。"));
+        var current = data.Folders[index];
+        if (current.SourceDirectory != profile.SourceDirectory || current.BackupDirectory != profile.BackupDirectory
+            || current.StateDirectory != profile.StateDirectory || current.RecoveryDirectory != profile.RecoveryDirectory)
+            ValidatePair(profile, current);
         data.Folders[index] = profile;
         Save();
     }
@@ -138,7 +138,7 @@ public sealed partial class FolderCatalog
         Directory.CreateDirectory(AppDirectory);
         PathSafety.EnsureSingleLinkForWrite(path);
         JsonFiles.Write(path, updated ?? data);
-        profiles = [.. data.Folders, .. data.Removed];
+        RefreshProfiles();
     }
 }
 
@@ -162,7 +162,7 @@ public sealed class FolderSession : IAsyncDisposable
     public DateTimeOffset? LastSuccessfulScanUtc => Status?.LastSuccessfulScanUtc;
     public CopyProgress? Progress => progress;
     public bool IsRunning => worker?.IsRunning == true;
-    public string Name => Path.GetFileName(Profile.SourceDirectory) is { Length: > 0 } name ? name : Profile.SourceDirectory;
+    public string Name => catalog.DisplayName(Profile);
     public event Action? Changed;
     public event Action<string>? Message;
 

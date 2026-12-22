@@ -1329,6 +1329,114 @@ var tests = new (string Name, Func<Task> Run)[]
             await Throws(() => FileDiff.CompareAsync(link, current));
             await Throws(() => DiffCopies.CreateAsync(current, link));
         }
+    }),
+    ("Shared source allows only exact matches and disjoint destinations", async () =>
+    {
+        var area = Path.Combine(root, "pairs");
+        string At(string path) => Path.Combine(area, path);
+        var catalog = new FolderCatalog(At("app"));
+        var filter = new FileFilter { Mode = FilterMode.Only, Extensions = [".txt"] };
+        var first = catalog.Propose(At("a/src"), At("b/out"), filter);
+        catalog.Add(first);
+        await using var session = new FolderSession(catalog, first);
+        Equal("src", session.Name);
+        var stale = catalog.Propose(At("a/src/."), At("c/out"), filter);
+        var second = catalog.ProposeDestination(first.Id, At("c/out"));
+        True(second.Filter.Includes("a.txt") && !second.Filter.Includes("a.bin"));
+        ThrowsSync(() => catalog.Add(second with { StateDirectory = first.StateDirectory }));
+        ThrowsSync(() => catalog.Add(second with { RecoveryDirectory = first.RecoveryDirectory }));
+        catalog.Add(second);
+        ThrowsSync(() => catalog.Add(stale));
+        True(session.Name.Contains(first.BackupDirectory));
+        True(catalog.DisplayName(second).Contains(second.BackupDirectory));
+        foreach (var path in new[] { "a", "a/src/sub", "b", "b/out", "b/out/sub", "c/out" })
+            ThrowsSync(() => catalog.Propose(At(path), At("z"), filter));
+        foreach (var path in new[] { "a", "a/src", "a/src/sub", "b", "b/out", "b/out/sub", "c", "c/out", "c/out/sub" })
+            ThrowsSync(() => catalog.Propose(At("z"), At(path), filter));
+        ThrowsSync(() => catalog.ProposeDestination(first.Id, first.BackupDirectory));
+        ThrowsSync(() => catalog.Update(second with { BackupDirectory = first.BackupDirectory }));
+        ThrowsSync(() => catalog.Update(second with { RecoveryDirectory = first.RecoveryDirectory }));
+        catalog.Remove(second.Id);
+        Equal("src", session.Name);
+        ThrowsSync(() => catalog.ProposeDestination(second.Id, At("z")));
+        var other = catalog.Propose(At("d/src"), At("d/out"), filter);
+        catalog.Add(other);
+        True(session.Name != catalog.DisplayName(other));
+    }),
+    ("Shared copies keep independent filters, resume, history and recovery across re-add", async () =>
+    {
+        var area = Path.Combine(root, "copies");
+        var source = Directory.CreateDirectory(Path.Combine(area, "src")).FullName;
+        var path = Path.Combine(source, "a.txt");
+        File.WriteAllText(path, "one");
+        File.WriteAllText(Path.Combine(source, "b.bin"), "two");
+        var catalog = new FolderCatalog(Path.Combine(area, "app"));
+        var first = catalog.Propose(source, Path.Combine(area, "x"), new FileFilter());
+        catalog.Add(first);
+        var second = catalog.ProposeDestination(first.Id, Path.Combine(area, "y"),
+            new FileFilter { Mode = FilterMode.Only, Extensions = [".txt"] });
+        True(first.Id != second.Id && first.StateDirectory != second.StateDirectory
+            && first.RecoveryDirectory != second.RecoveryDirectory);
+        // Legacy profiles can have storage outside the standard per-ID directory.
+        second = second with { StateDirectory = Path.Combine(area, "s"), RecoveryDirectory = Path.Combine(area, "r") };
+        catalog.Add(second);
+        await using var a = new FolderSession(catalog, first);
+        await a.Engine.InitializeAsync();
+        await using (var b = new FolderSession(catalog, second))
+        {
+            await b.Engine.InitializeAsync();
+            True(File.Exists(Path.Combine(first.BackupDirectory, "b.bin")));
+            False(File.Exists(Path.Combine(second.BackupDirectory, "b.bin")));
+            Directory.CreateDirectory(Path.GetDirectoryName(catalog.ResumePath(second.Id))!);
+            ResidentPreferences.Save(catalog.ResumePath(second.Id), second.Id, true);
+            False(a.ShouldResume());
+            True(b.ShouldResume());
+            File.WriteAllText(path, "changed");
+            await b.Engine.ResumeAsync();
+            Equal(1, (await b.Engine.SyncAsync()).Copied);
+            Equal("one", File.ReadAllText(Path.Combine(first.BackupDirectory, "a.txt")));
+            Equal(1, (await a.Engine.ReadHistoryAsync("a.txt")).Count);
+            Equal(2, (await b.Engine.ReadHistoryAsync("a.txt")).Count);
+            Equal(1, (await a.Engine.PreviewRetentionAsync(new(null, 0))).DeleteCount);
+            Equal(2, (await b.Engine.PreviewRetentionAsync(new(null, 0))).DeleteCount);
+        }
+        catalog.Remove(second.Id);
+        catalog = new FolderCatalog(catalog.AppDirectory);
+        var again = catalog.ProposeDestination(first.Id, second.BackupDirectory, second.Filter);
+        Equal(second.Id, again.Id);
+        catalog.Add(again);
+        await using var reopened = new FolderSession(catalog, again);
+        True(reopened.ShouldResume());
+        var update = (await reopened.Engine.ReadHistoryAsync()).Single(e => e.Kind == HistoryKind.Updated);
+        Equal("one", File.ReadAllText(reopened.Engine.GetPreservedPath(update)!));
+        await a.Engine.ResumeAsync();
+        Equal(1, (await a.Engine.SyncAsync()).Copied);
+        Equal("changed", File.ReadAllText(Path.Combine(first.BackupDirectory, "a.txt")));
+    }),
+    ("Shared source keeps mass change approvals specific to the destination", async () =>
+    {
+        var area = Path.Combine(root, "holds");
+        var source = Directory.CreateDirectory(Path.Combine(area, "src")).FullName;
+        for (var i = 0; i < 20; i++) File.WriteAllText(Path.Combine(source, $"{i}.txt"), "old");
+        var catalog = new FolderCatalog(Path.Combine(area, "app")) { MassChangeSensitivity = MassChangeSensitivity.High };
+        var first = catalog.Propose(source, Path.Combine(area, "x"), new FileFilter());
+        catalog.Add(first);
+        var second = catalog.ProposeDestination(first.Id, Path.Combine(area, "y"));
+        catalog.Add(second);
+        await using var a = new FolderSession(catalog, first);
+        await using var b = new FolderSession(catalog, second);
+        await a.Engine.InitializeAsync();
+        await b.Engine.InitializeAsync();
+        foreach (var path in Directory.GetFiles(source)) File.WriteAllText(path, "new");
+        await a.Engine.ResumeAsync();
+        await b.Engine.ResumeAsync();
+        await Throws(() => a.Engine.SyncAsync());
+        await Throws(() => b.Engine.SyncAsync());
+        await a.ApproveMassChange();
+        await a.Engine.ResumeAsync();
+        Equal(20, (await a.Engine.SyncAsync()).Copied);
+        Equal(20, b.MassChange!.Overwrites);
+        Equal("old", File.ReadAllText(Path.Combine(second.BackupDirectory, "0.txt")));
     })
 };
 
