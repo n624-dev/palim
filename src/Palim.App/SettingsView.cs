@@ -15,7 +15,7 @@ internal static class SettingsView
         layout.SelectedIndex = Math.Max(0, Array.IndexOf(keys, window.Model.Ui.Layout));
         layout.SelectionChanged += (_, _) => { if (layout.SelectedIndex >= 0) window.Model.SetLayout(keys[layout.SelectedIndex]); };
 
-        var autostart = new ToggleSwitch { Header = L.T("Windows の起動時に自動で常駐する") };
+        var autostart = new ToggleSwitch { Header = L.T("Windows の起動時に自動で常駐する"), OnContent = L.T("オン"), OffContent = L.T("オフ") };
         try { autostart.IsOn = Autostart.IsEnabled(); }
         catch (Exception error) { window.Model.Write(L.T("自動起動の設定を確認できません: ") + error.Message); }
         autostart.Toggled += (_, _) => window.Run(() => { Autostart.Set(autostart.IsOn); return Task.CompletedTask; });
