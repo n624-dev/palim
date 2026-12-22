@@ -162,6 +162,7 @@ internal static class HomeViews
         yield return (L.T("履歴"), () => HistoryView.Open(window, session), status?.Initialized == true);
         yield return (L.T("整合性を確認"), () => window.Run(() => VerifyAsync(window, session)), status?.Initialized == true);
         if (session.PendingCount > 0) yield return (L.T("保留を見る"), () => window.Run(() => ShowPendingAsync(window, session)), true);
+        yield return (L.T("コピー先を追加"), () => FolderView.AddDestination(window, session), status?.Initialized == true);
         yield return (L.T("コピー先を開く"), () => window.Run(() => { AppModel.OpenDirectory(session.Profile.BackupDirectory); return Task.CompletedTask; }), true);
         yield return (L.T("コピーするファイルを変更"), () => FolderView.Edit(window, session), status?.Mode is BackupMode.Running or BackupMode.Stopped);
         yield return (session.IsRunning ? L.T("一時停止") : L.T("再開"), () => window.Run(() => session.IsRunning ? session.PauseAsync() : session.StartAsync()),
@@ -242,6 +243,9 @@ internal static class HomeViews
         var verify = new AppBarButton { Label = L.T("整合性を確認") };
         verify.Click += (_, _) => { if ((list.SelectedItem as ListViewItem)?.Tag is FolderSession { Status.Initialized: true } chosen) window.Run(() => VerifyAsync(window, chosen)); };
         commands.SecondaryCommands.Add(verify);
+        var another = new AppBarButton { Label = L.T("コピー先を追加") };
+        another.Click += (_, _) => { if ((list.SelectedItem as ListViewItem)?.Tag is FolderSession { Status.Initialized: true } chosen) FolderView.AddDestination(window, chosen); };
+        commands.SecondaryCommands.Add(another);
         var panel = Ui.Stack(12, banner, commands, Ui.Card(list), Footer(window));
         update = () => { updateSummary(); foreach (var row in rows) row(); };
         return Ui.Scroll(panel, 860);

@@ -17,6 +17,12 @@ internal static class HistoryView
         var list = new ListView { SelectionMode = ListViewSelectionMode.Single };
         var restore = Ui.Button(L.T("この版に戻す"), () => { }, accent: true);
         HistoryEntry? Chosen() => (list.SelectedItem as ListViewItem)?.Tag as HistoryEntry;
+        var compare = new MenuFlyoutItem { Text = L.T("現在と比較"), IsEnabled = false };
+        compare.Click += (_, _) => window.Run(async () =>
+        {
+            if (Chosen() is { } entry) await DiffView.ShowAsync(window, session, entry);
+        });
+        var more = new Button { Content = Ui.Icon("\uE712", 16), Flyout = new MenuFlyout { Items = { compare } } };
 
         void Filter()
         {
@@ -31,7 +37,7 @@ internal static class HistoryView
             title.Text = found.Length > Shown
                 ? L.F($"{session.Name} の履歴（{found.Length}件中 新しい{Shown}件）")
                 : L.F($"{session.Name} の履歴（{found.Length}件）");
-            restore.IsEnabled = false;
+            restore.IsEnabled = compare.IsEnabled = false;
         }
 
         search.TextChanged += (_, _) => Filter();
@@ -42,6 +48,7 @@ internal static class HistoryView
             restore.Content = chosen?.Kind == HistoryKind.Updated ? L.T("変更前に戻す") : L.T("この版に戻す");
             try { restore.IsEnabled = chosen != null && session.Engine.GetPreservedPath(chosen) != null; }
             catch (IOException) { restore.IsEnabled = false; }
+            compare.IsEnabled = restore.IsEnabled;
         };
         restore.Click += (_, _) => window.Run(async () =>
         {
@@ -50,7 +57,7 @@ internal static class HistoryView
         Filter();
 
         var grid = new Grid { Padding = new Thickness(32, 12, 32, 20), RowSpacing = 10, MaxWidth = 860 };
-        UIElement[] rows = [title, search, Ui.Card(list), Ui.Columns(8, (Ui.Button(L.T("戻る"), window.ShowHome), -1), (new Grid(), 0), (restore, -1))];
+        UIElement[] rows = [title, search, Ui.Card(list), Ui.Columns(8, (Ui.Button(L.T("戻る"), window.ShowHome), -1), (new Grid(), 0), (more, -1), (restore, -1))];
         for (var i = 0; i < rows.Length; i++)
         {
             grid.RowDefinitions.Add(new RowDefinition { Height = i == 2 ? new GridLength(1, GridUnitType.Star) : GridLength.Auto });
