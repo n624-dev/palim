@@ -1995,6 +1995,16 @@ var tests = new (string Name, Func<Task> Run)[]
         await Throws(() => f.Engine.DeleteSnapshotAsync(good.Id));
         Equal(2, Directory.GetFiles(Path.Combine(store, "manifests")).Length);
         Equal(2, Directory.GetFiles(Path.Combine(store, "blobs")).Length);
+    }),
+    ("Long paths lose their middle and keep the folder name", () =>
+    {
+        Func<string, bool> Within(int length) => text => text.Length <= length;
+        Equal(@"C:\a\b", PathText.ShortenMiddle(@"C:\a\b", Within(20)));
+        Equal(@"OneDrive\…\Backup\Documents", PathText.ShortenMiddle(@"OneDrive\one\two\three\Backup\Documents", Within(28)));
+        Equal(@"\\server\share\…\Documents", PathText.ShortenMiddle(@"\\server\share\one\two\Documents", Within(28)));
+        Equal(@"…\Documents", PathText.ShortenMiddle(@"C:\one\two\Documents", Within(5)));
+        Equal("/home/…/Documents", PathText.ShortenMiddle("/home/one/two/three/Documents", Within(20)));
+        return Task.CompletedTask;
     })
 };
 

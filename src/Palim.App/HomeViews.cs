@@ -222,10 +222,7 @@ internal static class HomeViews
             var status = new StatusMark(20);
             var state = Ui.Text("", "Sub");
             var (main, updateMain) = MainAction(window, session);
-            var target = Ui.Text(Ui.ShortPath(session.Profile.BackupDirectory));
-            target.TextTrimming = TextTrimming.CharacterEllipsis;
-            target.TextWrapping = TextWrapping.NoWrap;
-            ToolTipService.SetToolTip(target, session.Profile.BackupDirectory);
+            var target = Ui.PathText(session.Profile.BackupDirectory);
             var row = Ui.Columns(12, (status, -1), (Ui.Text(session.Name, "BodyStrongTextBlockStyle"), 110),
                 (Ui.Stack(2, target, state), 0), (Ui.Row(8, main, Menu(window, session)), -1));
             list.Items.Add(new ListViewItem { Content = row, Tag = session, HorizontalContentAlignment = HorizontalAlignment.Stretch, Padding = new Thickness(12, 8, 12, 8) });

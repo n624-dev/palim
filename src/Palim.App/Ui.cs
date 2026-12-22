@@ -84,6 +84,24 @@ internal static class Ui
         return path;
     }
 
+    /// <summary>A path on one line that loses its middle when the space is short; the tooltip has all of it.</summary>
+    public static FrameworkElement PathText(string path)
+    {
+        var shown = ShortPath(path);
+        var block = new TextBlock { Text = shown, TextWrapping = TextWrapping.NoWrap, TextTrimming = TextTrimming.CharacterEllipsis };
+        ToolTipService.SetToolTip(block, path);
+        // The holder takes the column's width, which does not change with the text inside it.
+        var holder = new Grid { Children = { block } };
+        var probe = new TextBlock();
+        holder.SizeChanged += (_, args) => block.Text = Core.PathText.ShortenMiddle(shown, candidate =>
+        {
+            probe.Text = candidate;
+            probe.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
+            return probe.DesiredSize.Width <= args.NewSize.Width;
+        });
+        return holder;
+    }
+
     public static string Describe(FolderSession session) => session.Health switch
     {
         FolderHealth.Copying when session.Progress is { Total: > 0 } p => L.F($"コピー中 {Math.Min(p.Done + 1, p.Total)} / {p.Total}"),
