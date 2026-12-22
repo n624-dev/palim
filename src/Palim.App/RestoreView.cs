@@ -82,7 +82,7 @@ internal static class RestoreView
         _ => L.T("コピー先が変更されている")
     };
 
-    private static UIElement Review(RestorePlan plan)
+    internal static UIElement Review(RestorePlan plan)
     {
         var panel = Ui.Stack(10);
         void Group(string title, IEnumerable<RestoreItem> items)
@@ -99,7 +99,7 @@ internal static class RestoreView
         return new ScrollViewer { Content = panel, MaxHeight = 360 };
     }
 
-    private static async Task FinishAsync(MainWindow window, FolderSession session)
+    internal static async Task FinishAsync(MainWindow window, FolderSession session)
     {
         try { await Task.Run(() => session.Engine.CompleteRestoreAsync()); }
         catch (SafetyException error)

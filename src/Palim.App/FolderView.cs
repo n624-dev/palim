@@ -34,12 +34,23 @@ internal static class FolderView
         mode.SelectedIndex = (int)filter.Mode;
         var extensions = new TextBox { Header = L.T("拡張子（空白で区切る）"), PlaceholderText = L.T("例: .exe .o"), Text = string.Join(' ', filter.Extensions) };
         var folders = new TextBox { Header = L.T("いつも除くフォルダー名（空白で区切る）"), Text = string.Join(' ', filter.ExcludedFolders) };
+        var presets = FileFilter.Presets
+            .Select(p => new CheckBox { Content = p.Name, Tag = p.Id, IsChecked = filter.EnabledPresets.Contains(p.Id) }).ToArray();
+        var gitignore = new CheckBox { Content = L.T(".gitignore に従う"), IsChecked = filter.UseGitIgnore };
+        var maxSize = new NumberBox
+        {
+            Header = L.T("サイズの上限（MB、空欄は無制限）"), Minimum = 1, Maximum = 1_000_000_000,
+            Value = filter.MaxFileSizeBytes is { } limit ? limit / 1048576.0 : double.NaN
+        };
         static string[] Split(string text) => text.Split([' ', ',', '、', '　', ';'], StringSplitOptions.RemoveEmptyEntries);
         FileFilter Current() => new()
         {
             Mode = (FilterMode)Math.Max(0, mode.SelectedIndex),
             Extensions = Split(extensions.Text).Select(FileFilter.NormalizeExtension).Where(e => e.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
-            ExcludedFolders = Split(folders.Text).Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
+            ExcludedFolders = Split(folders.Text).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
+            EnabledPresets = presets.Where(p => p.IsChecked == true).Select(p => (string)p.Tag).ToArray(),
+            UseGitIgnore = gitignore.IsChecked == true,
+            MaxFileSizeBytes = double.IsNaN(maxSize.Value) ? null : (long)(maxSize.Value * 1048576)
         };
 
         // The extensions that actually exist in the source, so they can be picked instead of typed.
@@ -140,6 +151,8 @@ internal static class FolderView
         extensions.TextChanged += (_, _) => Recount();
         folders.TextChanged += (_, _) => Recount();
         mode.SelectionChanged += (_, _) => Recount();
+        foreach (var box in presets.Append(gitignore)) box.Click += (_, _) => Recount();
+        maxSize.ValueChanged += (_, _) => Recount();
 
         Border FolderCard(string label, TextBox input)
         {
@@ -162,7 +175,7 @@ internal static class FolderView
         {
             Header = L.T("コピーするファイルの指定"), IsExpanded = editing,
             HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            Content = Ui.Stack(10, mode, extensions, folders, found)
+            Content = Ui.Stack(10, [mode, extensions, folders, .. presets, gitignore, maxSize, found])
         };
         var arrow = Ui.Icon("\uE74B", 18);
         window.Show(Ui.Scroll(Ui.Stack(10, title, FolderCard(L.T("このPC"), source), arrow,

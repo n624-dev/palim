@@ -70,17 +70,27 @@ internal static class HomeViews
         {
             if (session.Health == FolderHealth.NotReady) window.Run(session.InitializeAndStartAsync);
             else if (session.Status?.Mode == BackupMode.NeedsReview) window.Run(() => KeepComputerVersionAsync(window, session));
+            else if (ShowsPending(session)) window.Run(() => ShowPendingAsync(window, session));
             else RestoreView.Open(window, session);
         };
         void Update()
         {
             button.Content = session.Health == FolderHealth.NotReady ? L.T("もう一度コピー")
                 : session.Status?.Mode == BackupMode.NeedsReview ? L.T("確認して続ける")
-                : session.Status?.Mode == BackupMode.Restoring ? L.T("復元を続ける") : L.T("ファイルを戻す");
+                : session.Status?.Mode == BackupMode.Restoring ? L.T("復元を続ける")
+                : ShowsPending(session) ? L.T("保留を見る") : L.T("ファイルを戻す");
             button.IsEnabled = session.Status != null;
         }
         return (button, Update);
     }
+
+    private static bool ShowsPending(FolderSession session) =>
+        session.PendingCount > 0 && session.Status?.Mode is BackupMode.Running or BackupMode.Stopped;
+
+    private static Task ShowPendingAsync(MainWindow window, FolderSession session) =>
+        window.ShowListAsync(session.LastSuccessfulScanUtc is { } at
+                ? L.F($"保留中（最後の完了 {at.ToLocalTime():M/d H:mm}）") : L.T("保留中"),
+            session.PendingFiles.Select(f => $"{f.RelativePath} — {f.Reason}").ToArray());
 
     private static async Task KeepComputerVersionAsync(MainWindow window, FolderSession session)
     {
@@ -112,6 +122,8 @@ internal static class HomeViews
     {
         var status = session.Status;
         yield return (L.T("ファイルを戻す"), () => RestoreView.Open(window, session), status?.Initialized == true);
+        yield return (L.T("履歴"), () => HistoryView.Open(window, session), status?.Initialized == true);
+        if (session.PendingCount > 0) yield return (L.T("保留を見る"), () => window.Run(() => ShowPendingAsync(window, session)), true);
         yield return (L.T("コピー先を開く"), () => window.Run(() => { AppModel.OpenDirectory(session.Profile.BackupDirectory); return Task.CompletedTask; }), true);
         yield return (L.T("コピーするファイルを変更"), () => FolderView.Edit(window, session), status?.Mode is BackupMode.Running or BackupMode.Stopped);
         yield return (session.IsRunning ? L.T("一時停止") : L.T("再開"), () => window.Run(() => session.IsRunning ? session.PauseAsync() : session.StartAsync()),
@@ -185,6 +197,7 @@ internal static class HomeViews
         }
         Command(Symbol.Add, L.T("フォルダーを追加"), _ => FolderView.Add(window));
         Command(Symbol.Undo, L.T("ファイルを戻す"), s => RestoreView.Open(window, s));
+        Command(Symbol.Clock, L.T("履歴"), s => { if (s.Status?.Initialized == true) HistoryView.Open(window, s); });
         Command(Symbol.OpenLocal, L.T("コピー先を開く"), s => window.Run(() => { AppModel.OpenDirectory(s.Profile.BackupDirectory); return Task.CompletedTask; }));
         Command(Symbol.Setting, L.T("条件を変更"), s => FolderView.Edit(window, s));
         var panel = Ui.Stack(12, banner, commands, Ui.Card(list), Footer(window));
