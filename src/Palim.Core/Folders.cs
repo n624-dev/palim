@@ -3,6 +3,7 @@ namespace Palim.Core;
 public sealed record CatalogData
 {
     public int SchemaVersion { get; init; } = 1;
+    public MassChangeSensitivity MassChangeSensitivity { get; init; } = MassChangeSensitivity.Normal;
     public List<BackupProfile> Folders { get; init; } = [];
     /// <summary>Folders taken off the list. Re-adding the same pair reuses its identity and recovery data.</summary>
     public List<BackupProfile> Removed { get; init; } = [];
@@ -12,9 +13,21 @@ public sealed record CatalogData
 public sealed class FolderCatalog
 {
     private readonly string path;
-    private CatalogData data;
+    private volatile CatalogData data;
     public string AppDirectory { get; }
     public IReadOnlyList<BackupProfile> Folders => data.Folders;
+
+    public MassChangeSensitivity MassChangeSensitivity
+    {
+        get => data.MassChangeSensitivity;
+        set
+        {
+            if (!Enum.IsDefined(value)) throw new ArgumentOutOfRangeException(nameof(value));
+            var updated = data with { MassChangeSensitivity = value };
+            Save(updated);
+            data = updated;
+        }
+    }
 
     public FolderCatalog(string appDirectory)
     {
@@ -96,11 +109,11 @@ public sealed class FolderCatalog
 
     private static bool Same(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
-    private void Save()
+    private void Save(CatalogData? updated = null)
     {
         Directory.CreateDirectory(AppDirectory);
         PathSafety.EnsureSingleLinkForWrite(path);
-        JsonFiles.Write(path, data);
+        JsonFiles.Write(path, updated ?? data);
     }
 }
 
@@ -119,6 +132,7 @@ public sealed class FolderSession : IAsyncDisposable
     public BackupEngine Engine => engine ?? throw new SafetyException(LoadError ?? L.T("このフォルダーは開けません。"));
     public BackupStatus? Status => engine?.Status;
     public IReadOnlyList<PendingFile> PendingFiles => Status?.PendingFiles ?? [];
+    public MassChangeHold? MassChange => Status?.MassChange;
     public int PendingCount => PendingFiles.Count;
     public DateTimeOffset? LastSuccessfulScanUtc => Status?.LastSuccessfulScanUtc;
     public CopyProgress? Progress => progress;
@@ -138,7 +152,7 @@ public sealed class FolderSession : IAsyncDisposable
     {
         try
         {
-            engine = new BackupEngine(Profile);
+            engine = new BackupEngine(Profile) { ReadSensitivity = () => catalog.MassChangeSensitivity };
             worker = new BackupWorker(engine);
             engine.Message += Forward;
             engine.Progress += value => { progress = value; Changed?.Invoke(); };
@@ -161,6 +175,7 @@ public sealed class FolderSession : IAsyncDisposable
             if (!status.Initialized) return FolderHealth.NotReady;
             if (status.Mode == BackupMode.NeedsReview || worker!.LastError != null) return FolderHealth.NeedsAttention;
             if (status.Mode == BackupMode.Restoring) return FolderHealth.Restoring;
+            if (status.MassChange != null) return FolderHealth.NeedsAttention;
             if (!worker.IsRunning) return FolderHealth.Paused;
             if (status.PendingCount > 0) return FolderHealth.NeedsAttention;
             // Not "up to date" until the first comparison since starting has finished.
@@ -170,7 +185,13 @@ public sealed class FolderSession : IAsyncDisposable
 
     public string? Problem => LoadError ?? (engine?.Status.Mode == BackupMode.NeedsReview
         ? L.T("コピー先がほかで変更されたため、上書きを止めています。")
-        : worker?.LastError ?? (PendingCount > 0 ? L.F($"{PendingCount} 件のファイルのコピーを保留しています。") : null));
+        : MassChange?.Problem ?? worker?.LastError ?? (PendingCount > 0 ? L.F($"{PendingCount} 件のファイルのコピーを保留しています。") : null));
+
+    public async Task ApproveMassChange(CancellationToken token = default)
+    {
+        await Engine.ApproveMassChange(token);
+        Changed?.Invoke();
+    }
 
     public async Task InitializeAndStartAsync()
     {

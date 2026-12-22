@@ -4,6 +4,8 @@ public static class Translations
 {
     public static readonly IReadOnlyDictionary<string, string> English = new Dictionary<string, string>(StringComparer.Ordinal)
     {
+        ["大量の変更を検出したため、自動コピーを停止しました。上書き予定 {0} 件、作業元で削除 {1} 件。"] = "Automatic copying paused due to widespread changes. Files to overwrite: {0}. Deleted at source: {1}.",
+        ["承認できる大量の変更はありません。"] = "There are no mass changes available for approval.",
         ["アクセスが拒否されました。"] = "Access denied.",
         ["ファイルが使用中です。"] = "File in use.",
         ["保留中"] = "Pending",

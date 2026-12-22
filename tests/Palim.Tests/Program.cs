@@ -7,6 +7,95 @@ Directory.CreateDirectory(root);
 var failures = new List<string>();
 var tests = new (string Name, Func<Task> Run)[]
 {
+    ("Mass changes pause before writes, survive restore and require exact one-time approval", async () =>
+    {
+        using var fixture = new Fixture(root);
+        for (var i = 0; i < 50; i++) fixture.Write($"{i}.txt", "original");
+        await fixture.Engine.InitializeAsync();
+        await fixture.Engine.ResumeAsync();
+        for (var i = 0; i < 49; i++) fixture.Write($"{i}.txt", "updated");
+        File.Delete(fixture.Source("49.txt"));
+        fixture.Write("new/file.txt", "new");
+        var last = fixture.Engine.LastSuccessfulScanUtc;
+        await Throws(() => fixture.Engine.SyncAsync());
+        Equal(BackupMode.Stopped, fixture.Engine.Status.Mode);
+        Equal(last, fixture.Engine.LastSuccessfulScanUtc);
+        Equal(0, fixture.Engine.Status.RetainedDeleted);
+        False(Directory.Exists(fixture.Backup("new")));
+        for (var i = 0; i < 50; i++) Equal("original", fixture.ReadBackup($"{i}.txt"));
+        fixture.Reopen();
+        var hold = fixture.Engine.Status.MassChange!;
+        Equal(49, hold.Overwrites);
+        Equal(1, hold.Deletions);
+        Equal(50, hold.Paths.Length);
+        True(hold.Paths.Contains("49.txt"));
+        await Throws(() => fixture.Engine.ResumeAsync());
+        await fixture.Engine.BeginRestoreAsync();
+        var plan = await fixture.Engine.PrepareRestoreAsync(["0.txt"]);
+        Equal(1, plan.Items.Count);
+        await fixture.Engine.CompleteRestoreAsync();
+        await fixture.Engine.ApproveMassChange();
+        fixture.Write("0.txt", "different");
+        await fixture.Engine.ResumeAsync();
+        await Throws(() => fixture.Engine.SyncAsync());
+        Equal("original", fixture.ReadBackup("0.txt"));
+        await fixture.Engine.ApproveMassChange();
+        await fixture.Engine.ResumeAsync();
+        Equal(50, (await fixture.Engine.SyncAsync()).Copied);
+        Equal("different", fixture.ReadBackup("0.txt"));
+        Equal("original", fixture.ReadBackup("49.txt"));
+        Equal(1, fixture.Engine.Status.RetainedDeleted);
+        for (var i = 0; i < 49; i++) fixture.Write($"{i}.txt", "again");
+        Equal(49, (await fixture.Engine.SyncAsync()).Copied);
+        for (var i = 0; i < 50; i++) fixture.Write($"{i}.txt", "another");
+        await Throws(() => fixture.Engine.SyncAsync());
+    }),
+    ("Shared sensitivity controls live sessions and a worker hold blocks resident resume", async () =>
+    {
+        using var fixture = new Fixture(root);
+        for (var i = 0; i < 20; i++) fixture.Write($"{i}.txt", "original");
+        await fixture.Engine.InitializeAsync();
+        fixture.Dispose();
+        var catalog = new FolderCatalog(Path.Combine(fixture.Root, "app"));
+        Equal(MassChangeSensitivity.Normal, catalog.MassChangeSensitivity);
+        await using var session = new FolderSession(catalog, fixture.Profile);
+        catalog.MassChangeSensitivity = MassChangeSensitivity.High;
+        Equal(MassChangeSensitivity.High, new FolderCatalog(catalog.AppDirectory).MassChangeSensitivity);
+        for (var i = 0; i < 20; i++) File.Delete(fixture.Source($"{i}.txt"));
+        var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.Changed += () => { if (session.Health == FolderHealth.NeedsAttention) paused.TrySetResult(); };
+        await session.StartAsync();
+        await paused.Task.WaitAsync(TimeSpan.FromSeconds(12));
+        await session.ShutdownAsync();
+        False(session.ShouldResume());
+        Equal(20, session.MassChange!.Deletions);
+        True(!string.IsNullOrEmpty(session.Problem));
+        await session.ApproveMassChange();
+        await session.Engine.ResumeAsync();
+        Equal(20, (await session.Engine.SyncAsync()).RetainedDeleted);
+        await session.Engine.SyncAsync();
+        True(session.MassChange == null);
+    }),
+    ("Low requires half of tracked files and Off permits mass changes", async () =>
+    {
+        using var fixture = new Fixture(root);
+        for (var i = 0; i < 402; i++) fixture.Write($"{i}.txt", "original");
+        await fixture.Engine.InitializeAsync();
+        fixture.Dispose();
+        var catalog = new FolderCatalog(Path.Combine(fixture.Root, "app")) { MassChangeSensitivity = MassChangeSensitivity.Low };
+        await using var session = new FolderSession(catalog, fixture.Profile);
+        await session.Engine.ResumeAsync();
+        for (var i = 0; i < 200; i++) File.Delete(fixture.Source($"{i}.txt"));
+        Equal(200, (await session.Engine.SyncAsync()).RetainedDeleted);
+        for (var i = 200; i < 401; i++) File.Delete(fixture.Source($"{i}.txt"));
+        await Throws(() => session.Engine.SyncAsync());
+        Equal(201, session.MassChange!.Deletions);
+        await session.ApproveMassChange();
+        catalog.MassChangeSensitivity = MassChangeSensitivity.Off;
+        File.Delete(fixture.Source("401.txt"));
+        await session.Engine.ResumeAsync();
+        Equal(402, (await session.Engine.SyncAsync()).RetainedDeleted);
+    }),
     ("Copy stages are temporary and startup cleanup is confined to direct stages", async () =>
     {
         using var fixture = new Fixture(root);

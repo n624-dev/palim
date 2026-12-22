@@ -184,6 +184,7 @@ public sealed partial class BackupEngine : IDisposable
                 throw new SafetyException(L.T("復元モードです。「復元を完了して停止状態に戻す」を先に実行してください。"));
             if (state.Mode == BackupMode.NeedsReview)
                 throw new SafetyException(L.T("コピー先が変更されています。復元または退避付き再同期で確認してください。"));
+            if (state.MassChange != null) throw new SafetyException(state.MassChange.Problem);
             // Resume only checks destinations. Keep existing holds until a complete scan.
             var held = new PendingSet(state.PendingFiles, keepPrevious: true);
             ValidateDestination(held: held);
@@ -220,6 +221,7 @@ public sealed partial class BackupEngine : IDisposable
             foreach (var file in inventory.Files.Values)
                 if (!state.Files.ContainsKey(file.RelativePath))
                     CheckNewDestination(file, held);
+            CheckMassChanges(inventory, held);
             EnsureJournal(token);
             var changes = new List<FileChange>();
             var copied = 0;
@@ -617,6 +619,7 @@ public sealed partial class BackupEngine : IDisposable
     private void UpdateStatus() => Volatile.Write(ref status, new BackupStatus(state.Initialized, state.Mode,
         state.Files.Count, state.Files.Values.Count(f => f.DeletedFromSourceUtc != null), state.LastScanUtc, state.Notice)
     {
+        MassChange = state.MassChange,
         PendingFiles = state.PendingFiles.AsReadOnly(),
         LastSuccessfulScanUtc = state.LastSuccessfulScanUtc
     });

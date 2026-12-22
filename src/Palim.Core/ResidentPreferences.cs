@@ -11,7 +11,7 @@ public sealed record ResidentPreferences
 
     public static bool ShouldResume(string path, string profileId, BackupStatus status)
     {
-        if (!status.Initialized || status.Mode != BackupMode.Stopped || !File.Exists(path)) return false;
+        if (status.MassChange != null || !status.Initialized || status.Mode != BackupMode.Stopped || !File.Exists(path)) return false;
         PathSafety.EnsureNoLinks(path);
         var saved = JsonFiles.Read<ResidentPreferences>(path);
         return saved.ResumeBackup && saved.ProfileId == profileId;
