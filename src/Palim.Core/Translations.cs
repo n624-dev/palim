@@ -250,6 +250,7 @@ public static class Translations
         ["確認後にファイルが変更されました。再確認してください: {0}"] = "The file changed after the check. Please check again: {0}",
         ["退避データの照合に失敗しました: {0}"] = "Verifying the saved copy failed: {0}",
         ["この版では読めないフォルダー一覧です。"] = "This version cannot read the folder list.",
+        ["{0} → {1}"] = "{0} → {1}",
         ["ほかのバックアップと重なっています: {0}"] = "Overlaps with another backup: {0}",
         ["一覧にないフォルダーです。"] = "The folder is not in the list.",
         ["このフォルダーは開けません。"] = "This folder cannot be opened.",
