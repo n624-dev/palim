@@ -106,7 +106,8 @@ public sealed partial class FolderCatalog
         var index = data.Folders.FindIndex(p => p.Id == profile.Id);
         if (index < 0) throw new SafetyException(L.T("一覧にないフォルダーです。"));
         var current = data.Folders[index];
-        if (current.SourceDirectory != profile.SourceDirectory || current.BackupDirectory != profile.BackupDirectory
+        if (current.SnapshotLocation != profile.SnapshotLocation
+            || current.SourceDirectory != profile.SourceDirectory || current.BackupDirectory != profile.BackupDirectory
             || current.StateDirectory != profile.StateDirectory || current.RecoveryDirectory != profile.RecoveryDirectory)
             ValidatePair(profile, current);
         data.Folders[index] = profile;
@@ -145,7 +146,7 @@ public sealed partial class FolderCatalog
 public enum FolderHealth { NotReady, Copying, UpToDate, Paused, Restoring, NeedsAttention }
 
 /// <summary>One folder at run time: its engine, its watcher and what the user should be told.</summary>
-public sealed class FolderSession : IAsyncDisposable
+public sealed partial class FolderSession : IAsyncDisposable
 {
     private readonly FolderCatalog catalog;
     private BackupEngine? engine;

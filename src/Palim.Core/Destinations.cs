@@ -31,6 +31,7 @@ public sealed partial class FolderCatalog
     private void ValidatePair(BackupProfile profile, BackupProfile? replacing = null)
     {
         PathSafety.Validate(profile);
+        ValidateSnapshotLocation(profile, profiles);
         var source = profile.SourceDirectory;
         var destination = profile.BackupDirectory;
         static bool Overlaps(string a, string b) => PathSafety.Within(a, b) || PathSafety.Within(b, a);

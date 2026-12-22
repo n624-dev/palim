@@ -84,12 +84,12 @@ public sealed record FileInventory(IReadOnlyDictionary<string, SnapshotFile> Fil
     public static SnapshotFile Capture(string root, string relative, string outputRoot, string? expectedHash = null) =>
         TryCapture(root, relative, outputRoot, expectedHash, null)!;
 
-    internal static SnapshotFile? TryCapture(string root, string relative, string outputRoot, string? expectedHash, PendingSet? held)
+    internal static SnapshotFile? TryCapture(string root, string relative, string outputRoot, string? expectedHash, PendingSet? held, string? inputRelative = null)
     {
         var target = PathSafety.Resolve(outputRoot, relative);
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
         FileStream stream;
-        try { stream = OpenStable(PathSafety.Resolve(root, relative)); }
+        try { stream = OpenStable(PathSafety.Resolve(root, inputRelative ?? relative)); }
         catch (Exception error) when (held != null && held.Record(relative, error)) { return null; }
         using var input = stream;
         string hash;

@@ -67,7 +67,7 @@ public sealed partial class BackupEngine
             foreach (var other in catalog.Profiles)
             {
                 if (other.Id == profile.Id) continue;
-                string[] paths = [other.SourceDirectory, other.BackupDirectory, other.StateDirectory, other.RecoveryDirectory];
+                string[] paths = [other.SourceDirectory, other.BackupDirectory, other.StateDirectory, other.RecoveryDirectory, SnapshotStore.DirectoryFor(other)];
                 if (paths.Any(path => PathSafety.Within(root, path) || PathSafety.Within(path, root)))
                     throw new SafetyException(L.F($"ほかのバックアップと重なっています: {other.SourceDirectory}"));
             }

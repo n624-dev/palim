@@ -34,7 +34,7 @@ public static class PathSafety
         return new string(share, 0, Array.IndexOf(share, '\0')) + path[2..];
     }
 
-    public static string Resolve(string root, string relative)
+    internal static void ValidateRelative(string relative)
     {
         if (string.IsNullOrWhiteSpace(relative) || Path.IsPathRooted(relative)
             || relative.Split(['/', '\\']).Any(p => p is "" or "." or "..")
@@ -42,6 +42,11 @@ public static class PathSafety
             throw new SafetyException(L.F($"不正な相対パスです: {relative}"));
         if (relative.Split(['/', '\\'])[0].StartsWith(".msys-backup-", StringComparison.OrdinalIgnoreCase))
             throw new SafetyException(L.F($"アプリの予約名です: {relative}"));
+    }
+
+    public static string Resolve(string root, string relative)
+    {
+        ValidateRelative(relative);
         var full = Path.GetFullPath(Path.Combine(Normalize(root), relative));
         if (!Within(full, root)) throw new SafetyException(L.T("パスが対象フォルダー外に出ています。"));
         EnsureNoLinks(full);
@@ -53,8 +58,12 @@ public static class PathSafety
         if (!Guid.TryParseExact(profile.Id, "N", out _)) throw new SafetyException(L.T("プロファイル ID が不正です。"));
         if (profile.QuietSeconds < 1 || profile.ScanIntervalSeconds < 1)
             throw new SafetyException(L.T("監視間隔は正の値で指定してください。"));
-        var roots = new[] { profile.SourceDirectory, profile.BackupDirectory, profile.StateDirectory, profile.RecoveryDirectory }
-            .Select(Normalize).ToArray();
+        ValidateRoots(profile.SourceDirectory, profile.BackupDirectory, profile.StateDirectory, profile.RecoveryDirectory);
+    }
+
+    internal static void ValidateRoots(params string[] paths)
+    {
+        var roots = paths.Select(Normalize).ToArray();
         foreach (var root in roots)
         {
             // The root of a drive or of a share is refused, and so are device paths.

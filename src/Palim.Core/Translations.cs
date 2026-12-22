@@ -4,6 +4,9 @@ public static class Translations
 {
     public static readonly IReadOnlyDictionary<string, string> English = new Dictionary<string, string>(StringComparer.Ordinal)
     {
+        ["スナップショットの保存場所がほかのフォルダーと重なっています。"] = "The snapshot location overlaps another folder.",
+        ["スナップショットのデータが不正です。"] = "Invalid snapshot data.",
+        ["作業元をすべて読み取れないため、スナップショットを保存できません。"] = "Cannot save a snapshot because some source files could not be read.",
         ["コピー先は登録済みのバックアップに使用されています。"] = "The destination belongs to a registered backup.",
         ["コピー先をすべて読み取れないため、引き継ぎを中止しました。"] = "Takeover stopped because the destination could not be read completely.",
         ["作業元をすべて読み取れないため、引き継ぎを中止しました。"] = "Takeover stopped because the source could not be read completely.",
