@@ -1,0 +1,8 @@
+Palim
+
+- No administrator rights are needed. It is installed for the current user only.
+- The runtimes it needs (.NET, Windows App SDK) are included.
+- The installer is not signed, so Windows may show a warning.
+- Installing does not start copying. Add a folder in the app to start.
+- Uninstalling keeps your settings, the saved versions (%LOCALAPPDATA%\Palim) and the copies.
+- There are no automatic updates. To update, run the new Setup.exe.

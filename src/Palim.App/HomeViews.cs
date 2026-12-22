@@ -1,0 +1,235 @@
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Palim.Core;
+
+namespace Palim.App;
+
+/// <summary>The home screen in its three selectable layouts. All offer the same actions.</summary>
+internal static class HomeViews
+{
+    public static UIElement Build(MainWindow window, out Action update)
+    {
+        if (window.Model.Sessions.Count == 0) { update = () => { }; return Welcome(window); }
+        return window.Model.Ui.Layout switch { "B" => List(window, out update), "C" => Navigation(window, out update), _ => Glance(window, out update) };
+    }
+
+    private static UIElement Welcome(MainWindow window) => Ui.Scroll(Ui.Stack(14,
+        Ui.Icon("\uE753", 72),
+        Ui.Text(L.T("バックアップするフォルダーを追加しましょう"), "Title", center: true),
+        Centered(Ui.Button(L.T("＋ フォルダーを追加"), () => FolderView.Add(window), accent: true)),
+        Footer(window)), 520);
+
+    private static FrameworkElement Centered(FrameworkElement element) { element.HorizontalAlignment = HorizontalAlignment.Center; return element; }
+
+    private static FrameworkElement Footer(MainWindow window) => Centered(Ui.Row(8,
+        Ui.Link(L.T("記録"), () => SettingsView.Records(window)), Ui.Link(L.T("設定"), () => SettingsView.Settings(window))));
+
+    // ---- shared pieces ----
+
+    /// <summary>The overall state: the most urgent folder wins.</summary>
+    private static (FrameworkElement Mark, TextBlock Title, TextBlock Detail, Button Toggle, Action Update) Summary(MainWindow window, double size)
+    {
+        var mark = new StatusMark(size);
+        var title = Ui.Text("", size > 60 ? "TitleLargeTextBlockStyle" : "SubtitleTextBlockStyle");
+        var detail = Ui.Text("", "Sub");
+        var toggle = new Button();
+        toggle.Click += (_, _) => window.Run(async () =>
+        {
+            var running = window.Model.Sessions.Where(s => s.IsRunning).ToArray();
+            if (running.Length > 0) foreach (var session in running) await session.PauseAsync();
+            else foreach (var session in window.Model.Sessions.Where(s => s.Status is { Initialized: true, Mode: BackupMode.Stopped })) await session.StartAsync();
+        });
+        void Update()
+        {
+            var all = window.Model.Sessions;
+            var attention = all.Where(s => s.Health is FolderHealth.NeedsAttention or FolderHealth.NotReady).ToArray();
+            var copying = all.FirstOrDefault(s => s.Health == FolderHealth.Copying);
+            var paused = all.Count(s => s.Health == FolderHealth.Paused);
+            var (health, head, text) =
+                attention.Length > 0 ? (FolderHealth.NeedsAttention, L.T("確認が必要です"), $"{attention[0].Name}: {Ui.Describe(attention[0])}") :
+                copying != null ? (FolderHealth.Copying, copying.Progress is { Total: > 0 } ? L.T("コピー中…") : L.T("確認中…"),
+                    copying.Progress?.CurrentFile is { } file ? L.F($"{copying.Name} の {file} をコピーしています") : L.F($"{copying.Name} の内容を確認しています")) :
+                all.Any(s => s.Health == FolderHealth.Restoring) ? (FolderHealth.Restoring, L.T("復元の途中です"), "") :
+                paused == all.Count ? (FolderHealth.Paused, L.T("一時停止中"), "") :
+                paused > 0 ? (FolderHealth.Paused, L.T("一部が一時停止中"), L.F($"{all.Count}フォルダー中 {paused}つを止めています。")) :
+                (FolderHealth.UpToDate, L.T("すべて最新です"), L.F($"{all.Count}フォルダー"));
+            mark.Show(health);
+            title.Text = head;
+            detail.Text = text;
+            detail.Visibility = text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            toggle.Content = all.Any(s => s.IsRunning) ? L.T("すべて一時停止") : L.T("すべて再開");
+        }
+        return (mark, title, detail, toggle, Update);
+    }
+
+    /// <summary>The one action a folder's state calls for, next to the menu with everything else.</summary>
+    private static (Button Main, Action Update) MainAction(MainWindow window, FolderSession session)
+    {
+        var button = new Button { MinWidth = 120 };
+        button.Click += (_, _) =>
+        {
+            if (session.Health == FolderHealth.NotReady) window.Run(session.InitializeAndStartAsync);
+            else if (session.Status?.Mode == BackupMode.NeedsReview) window.Run(() => KeepComputerVersionAsync(window, session));
+            else RestoreView.Open(window, session);
+        };
+        void Update()
+        {
+            button.Content = session.Health == FolderHealth.NotReady ? L.T("もう一度コピー")
+                : session.Status?.Mode == BackupMode.NeedsReview ? L.T("確認して続ける")
+                : session.Status?.Mode == BackupMode.Restoring ? L.T("復元を続ける") : L.T("ファイルを戻す");
+            button.IsEnabled = session.Status != null;
+        }
+        return (button, Update);
+    }
+
+    private static async Task KeepComputerVersionAsync(MainWindow window, FolderSession session)
+    {
+        if (!await window.AskAsync(L.T("パソコンの内容で続けますか？"),
+            L.T("コピー先がこのアプリ以外で変更されています。\n\nコピー先の今の内容を退避してから、パソコンの内容で上書きして再開します。\n\nコピー先の内容をパソコンに戻したい場合は「やめる」を押し、… から「ファイルを戻す」を使ってください。"), L.T("退避して続ける"))) return;
+        if (session.IsRunning) await session.PauseAsync();
+        var folder = await Task.Run(() => session.Engine.PreserveDestinationAndReconcileAsync());
+        window.Model.Write(L.T("コピー先の変更の退避先: ") + folder);
+        await session.StartAsync();
+    }
+
+    private static Button Menu(MainWindow window, FolderSession session)
+    {
+        var flyout = new MenuFlyout();
+        flyout.Opening += (_, _) =>
+        {
+            flyout.Items.Clear();
+            foreach (var (text, action, enabled) in Actions(window, session))
+            {
+                var item = new MenuFlyoutItem { Text = text, IsEnabled = enabled };
+                item.Click += (_, _) => action();
+                flyout.Items.Add(item);
+            }
+        };
+        return new Button { Content = Ui.Icon("\uE712", 16), Flyout = flyout };
+    }
+
+    private static IEnumerable<(string, Action, bool)> Actions(MainWindow window, FolderSession session)
+    {
+        var status = session.Status;
+        yield return (L.T("ファイルを戻す"), () => RestoreView.Open(window, session), status?.Initialized == true);
+        yield return (L.T("コピー先を開く"), () => window.Run(() => { AppModel.OpenDirectory(session.Profile.BackupDirectory); return Task.CompletedTask; }), true);
+        yield return (L.T("コピーするファイルを変更"), () => FolderView.Edit(window, session), status?.Mode is BackupMode.Running or BackupMode.Stopped);
+        yield return (session.IsRunning ? L.T("一時停止") : L.T("再開"), () => window.Run(() => session.IsRunning ? session.PauseAsync() : session.StartAsync()),
+            status is { Initialized: true, Mode: BackupMode.Running or BackupMode.Stopped });
+        yield return (L.T("一覧から外す"), () => window.Run(async () =>
+        {
+            if (!await window.AskAsync(L.F($"{session.Name} を一覧から外しますか？"), L.T("自動コピーをやめます。コピー先のファイル、設定、退避データは削除しません。"), L.T("外す"))) return;
+            await window.Model.RemoveAsync(session);
+            window.ShowHome();
+        }), true);
+    }
+
+    private static (UIElement Card, Action Update) FolderCard(MainWindow window, FolderSession session)
+    {
+        var mark = new StatusMark(22);
+        var detail = Ui.Text("", "Sub");
+        var (main, updateMain) = MainAction(window, session);
+        var target = Ui.Text("→ " + Ui.ShortPath(session.Profile.BackupDirectory), "Sub");
+        target.TextTrimming = TextTrimming.CharacterEllipsis;
+        target.TextWrapping = TextWrapping.NoWrap;
+        ToolTipService.SetToolTip(target, $"{session.Profile.SourceDirectory}\n→ {session.Profile.BackupDirectory}");
+        var card = Ui.Card(Ui.Columns(14, (mark, -1),
+            (Ui.Stack(2, Ui.Text(session.Name, "BodyStrongTextBlockStyle"), detail, target), 0),
+            (Ui.Row(8, main, Menu(window, session)), -1)));
+        return (card, () => { mark.Show(session.Health); detail.Text = Ui.Describe(session); updateMain(); });
+    }
+
+    // ---- A: one glance ----
+
+    private static UIElement Glance(MainWindow window, out Action update)
+    {
+        var (mark, title, detail, toggle, updateSummary) = Summary(window, 96);
+        title.HorizontalAlignment = detail.HorizontalAlignment = HorizontalAlignment.Center;
+        detail.TextAlignment = TextAlignment.Center;
+        var cards = window.Model.Sessions.Select(s => FolderCard(window, s)).ToArray();
+        var add = Ui.Button(L.T("＋ フォルダーを追加"), () => FolderView.Add(window));
+        add.HorizontalAlignment = HorizontalAlignment.Stretch;
+        var panel = Ui.Stack(12, Centered(mark), title, detail, Centered(toggle));
+        foreach (var (card, _) in cards) panel.Children.Add(card);
+        panel.Children.Add(add);
+        panel.Children.Add(Footer(window));
+        update = () => { updateSummary(); foreach (var (_, one) in cards) one(); };
+        return Ui.Scroll(panel);
+    }
+
+    // ---- B: list ----
+
+    private static UIElement List(MainWindow window, out Action update)
+    {
+        var (mark, title, detail, toggle, updateSummary) = Summary(window, 40);
+        var banner = Ui.Card(Ui.Columns(16, (mark, -1), (Ui.Stack(2, title, detail), 0), (toggle, -1)));
+        var list = new ListView { SelectionMode = ListViewSelectionMode.Single };
+        var rows = new List<Action>();
+        foreach (var session in window.Model.Sessions)
+        {
+            var status = new StatusMark(20);
+            var state = Ui.Text("", "Sub");
+            var (main, updateMain) = MainAction(window, session);
+            var row = Ui.Columns(12, (status, -1), (Ui.Text(session.Name, "BodyStrongTextBlockStyle"), 110),
+                (Ui.Stack(2, Ui.Text(Ui.ShortPath(session.Profile.BackupDirectory)), state), 0), (Ui.Row(8, main, Menu(window, session)), -1));
+            list.Items.Add(new ListViewItem { Content = row, Tag = session, HorizontalContentAlignment = HorizontalAlignment.Stretch, Padding = new Thickness(12, 8, 12, 8) });
+            rows.Add(() => { status.Show(session.Health); state.Text = Ui.Describe(session); updateMain(); });
+        }
+        list.SelectedIndex = 0;
+        var commands = new CommandBar { DefaultLabelPosition = CommandBarDefaultLabelPosition.Right, HorizontalAlignment = HorizontalAlignment.Left };
+        void Command(Symbol symbol, string label, Action<FolderSession> action)
+        {
+            var button = new AppBarButton { Icon = new SymbolIcon(symbol), Label = label };
+            button.Click += (_, _) => { if ((list.SelectedItem as ListViewItem)?.Tag is FolderSession chosen) action(chosen); };
+            commands.PrimaryCommands.Add(button);
+        }
+        Command(Symbol.Add, L.T("フォルダーを追加"), _ => FolderView.Add(window));
+        Command(Symbol.Undo, L.T("ファイルを戻す"), s => RestoreView.Open(window, s));
+        Command(Symbol.OpenLocal, L.T("コピー先を開く"), s => window.Run(() => { AppModel.OpenDirectory(s.Profile.BackupDirectory); return Task.CompletedTask; }));
+        Command(Symbol.Setting, L.T("条件を変更"), s => FolderView.Edit(window, s));
+        var panel = Ui.Stack(12, banner, commands, Ui.Card(list), Footer(window));
+        update = () => { updateSummary(); foreach (var row in rows) row(); };
+        return Ui.Scroll(panel, 860);
+    }
+
+    // ---- C: settings app ----
+
+    private static UIElement Navigation(MainWindow window, out Action update)
+    {
+        var (mark, title, detail, toggle, updateSummary) = Summary(window, 48);
+        var panel = Ui.Stack(10, Ui.Text(L.T("状態"), "Title"), Ui.Card(Ui.Columns(16, (mark, -1), (Ui.Stack(2, title, detail), 0), (toggle, -1))));
+        var rows = new List<Action>();
+        foreach (var session in window.Model.Sessions)
+        {
+            var status = new StatusMark(18);
+            var state = Ui.Text("", "Sub");
+            var (main, updateMain) = MainAction(window, session);
+            var header = Ui.Columns(12, (status, -1), (Ui.Text(session.Name, "BodyStrongTextBlockStyle"), -1), (state, 0));
+            panel.Children.Add(new Expander
+            {
+                Header = header, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                IsExpanded = window.Model.Sessions.Count == 1,
+                Content = Ui.Stack(8, Ui.Text($"{session.Profile.SourceDirectory} → {Ui.ShortPath(session.Profile.BackupDirectory)}", "Sub"), Ui.Row(8, main, Menu(window, session)))
+            });
+            rows.Add(() => { status.Show(session.Health); state.Text = Ui.Describe(session); updateMain(); });
+        }
+        panel.Children.Add(Ui.Button(L.T("＋ フォルダーを追加"), () => FolderView.Add(window), accent: true));
+        var navigation = new NavigationView
+        {
+            PaneDisplayMode = NavigationViewPaneDisplayMode.Left, OpenPaneLength = 200, IsSettingsVisible = true,
+            IsBackButtonVisible = NavigationViewBackButtonVisible.Collapsed, IsPaneToggleButtonVisible = false,
+            Content = Ui.Scroll(panel)
+        };
+        var home = new NavigationViewItem { Content = L.T("状態"), Icon = new SymbolIcon(Symbol.Home), Tag = "home" };
+        navigation.MenuItems.Add(home);
+        navigation.MenuItems.Add(new NavigationViewItem { Content = L.T("記録"), Icon = new SymbolIcon(Symbol.List), Tag = "records" });
+        navigation.SelectedItem = home;
+        navigation.SelectionChanged += (_, args) =>
+        {
+            if (args.IsSettingsSelected) SettingsView.Settings(window);
+            else if ((args.SelectedItem as NavigationViewItem)?.Tag as string == "records") SettingsView.Records(window);
+        };
+        update = () => { updateSummary(); foreach (var row in rows) row(); };
+        return navigation;
+    }
+}

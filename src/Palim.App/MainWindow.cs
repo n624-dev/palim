@@ -1,0 +1,201 @@
+using System.Runtime.InteropServices;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Palim.Core;
+
+namespace Palim.App;
+
+/// <summary>One window showing one view at a time.</summary>
+public sealed class MainWindow : Window
+{
+    private readonly ContentControl host = new() { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch, IsTabStop = false };
+    private readonly ProgressBar working = new() { IsIndeterminate = true, Visibility = Visibility.Collapsed, VerticalAlignment = VerticalAlignment.Top };
+    private readonly Grid root;
+    private Action? refresh;
+    private bool refreshQueued;
+    private bool busy;
+    private bool closing;
+    private bool trayHintShown;
+    private readonly Tray tray;
+    private readonly HashSet<string> announced = [];
+    public AppModel Model { get; }
+
+    public MainWindow()
+    {
+        var title = new TextBlock { Text = "Palim", FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(16, 0, 0, 0) };
+        var bar = new Grid { Height = 32, Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), Children = { title } };
+        root = new Grid { RowDefinitions = { new RowDefinition { Height = GridLength.Auto }, new RowDefinition() }, Children = { bar, host, working } };
+        Grid.SetRow(host, 1);
+        Grid.SetRow(working, 1);
+        Title = title.Text;
+        Content = root;
+        SystemBackdrop = new MicaBackdrop();
+        ExtendsContentIntoTitleBar = true;
+        SetTitleBar(bar);
+        AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "app.ico"));
+        var scale = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)) / 96.0;
+        AppWindow.Resize(new Windows.Graphics.SizeInt32((int)(900 * scale), (int)(680 * scale)));
+
+        Model = new AppModel(Program.DataDirectory, action => DispatcherQueue.TryEnqueue(() => action()));
+        Model.Changed += QueueRefresh;
+        Model.Changed += UpdateTray;
+        AppWindow.Closing += OnClosing;
+
+        tray = new Tray(WinRT.Interop.WindowNative.GetWindowHandle(this), Path.Combine(AppContext.BaseDirectory, "app.ico"));
+        tray.Open += BringForward;
+        tray.Menu = TrayMenu;
+        // Never hold up shutdown; give an in-flight copy a moment to finish.
+        tray.SessionEnding += () => Task.Run(Model.ShutdownAsync).Wait(TimeSpan.FromSeconds(4));
+    }
+
+    private IReadOnlyList<(string, Action)> TrayMenu()
+    {
+        var entries = new List<(string, Action)> { (L.T("開く"), BringForward) };
+        if (!busy && Model.Sessions.Any(s => s.IsRunning))
+            entries.Add((L.T("すべて一時停止"), () => Run(async () => { foreach (var s in Model.Sessions.Where(s => s.IsRunning).ToArray()) await s.PauseAsync(); })));
+        else if (!busy && Model.Sessions.Any(s => s.Status is { Initialized: true, Mode: BackupMode.Stopped }))
+            entries.Add((L.T("すべて再開"), () => Run(async () => { foreach (var s in Model.Sessions.Where(s => s.Status is { Initialized: true, Mode: BackupMode.Stopped }).ToArray()) await s.StartAsync(); })));
+        entries.Add((L.T("終了"), RequestExit));
+        return entries;
+    }
+
+    private void UpdateTray()
+    {
+        var health = Model.Sessions.Select(s => s.Health).ToArray();
+        tray.SetTip("Palim: " + (health.Length == 0 ? L.T("未設定")
+            : health.Any(h => h is FolderHealth.NeedsAttention or FolderHealth.NotReady) ? L.T("確認が必要です")
+            : health.Contains(FolderHealth.Copying) ? L.T("コピー中")
+            : health.All(h => h == FolderHealth.UpToDate) ? L.T("すべて最新です") : L.T("一時停止中")));
+        foreach (var session in Model.Sessions)
+        {
+            if (session.Status?.Mode != BackupMode.NeedsReview) announced.Remove(session.Profile.Id);
+            else if (announced.Add(session.Profile.Id))
+                tray.Notify(L.F($"{session.Name}: コピー先の変更を検出し、上書きを止めました。"));
+        }
+    }
+
+    public void Start(bool background)
+    {
+        ShowHome();
+        if (!background) Activate();
+        UpdateTray();
+        _ = ResumeAsync();
+    }
+
+    private async Task ResumeAsync()
+    {
+        await Model.ResumeAsync();
+        UpdateTray();
+        if (Model.Sessions.Any(s => !s.IsRunning && s.ShouldResume()))
+            tray.Notify(L.T("バックアップを再開できませんでした。画面を開いて確認してください。"));
+    }
+
+    // Progress arrives once per file, so refreshes are merged.
+    private void QueueRefresh()
+    {
+        if (refreshQueued) return;
+        refreshQueued = true;
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { refreshQueued = false; refresh?.Invoke(); });
+    }
+
+    /// <summary>Replaces the current view; update is called whenever a folder's state changes.</summary>
+    public void Show(UIElement view, Action? update = null)
+    {
+        refresh = update;
+        host.Content = view;
+        update?.Invoke();
+    }
+
+    public void ShowHome() => Show(HomeViews.Build(this, out var update), update);
+
+    public async Task RunAsync(Func<Task> action)
+    {
+        if (busy) return;
+        busy = true;
+        host.IsEnabled = false;
+        working.Visibility = Visibility.Visible;
+        try { await action(); }
+        catch (Exception error)
+        {
+            Model.Write(L.T("処理を中止しました: ") + error.Message);
+            await AlertAsync(L.T("処理を中止しました"), error.Message);
+        }
+        finally
+        {
+            busy = false;
+            host.IsEnabled = true;
+            working.Visibility = Visibility.Collapsed;
+            refresh?.Invoke();
+        }
+    }
+
+    public void Run(Func<Task> action) => _ = RunAsync(action);
+
+    public async Task<bool> AskAsync(string title, object content, string yes, string? no = null) =>
+        await new ContentDialog
+        {
+            XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = title, Content = content,
+            PrimaryButtonText = yes, CloseButtonText = no ?? L.T("やめる"), DefaultButton = ContentDialogButton.Primary
+        }.ShowAsync() == ContentDialogResult.Primary;
+
+    public async Task AlertAsync(string title, string message) =>
+        await new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = title, Content = message, CloseButtonText = L.T("閉じる") }.ShowAsync();
+
+    /// <summary>Every name, in a list that scrolls and only builds the rows on screen.</summary>
+    public async Task ShowListAsync(string title, IReadOnlyList<string> items) =>
+        await new ContentDialog
+        {
+            XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = L.F($"{title}（{items.Count}件）"), CloseButtonText = L.T("閉じる"),
+            Content = new ListView
+            {
+                ItemsSource = items, SelectionMode = ListViewSelectionMode.None,
+                Width = 480, Height = Math.Max(160, root.ActualHeight - 260)
+            }
+        }.ShowAsync();
+
+    public async Task<string?> PickFolderAsync() =>
+        (await new Microsoft.Windows.Storage.Pickers.FolderPicker(AppWindow.Id).PickSingleFolderAsync())?.Path;
+
+    public void BringForward() => DispatcherQueue.TryEnqueue(() =>
+    {
+        (AppWindow.Presenter as OverlappedPresenter)?.Restore();
+        AppWindow.Show();
+        Activate();
+    });
+
+    public void RequestExit() => DispatcherQueue.TryEnqueue(async () => await ExitAsync());
+
+    private async Task ExitAsync()
+    {
+        if (closing) return;
+        if (busy)
+        {
+            BringForward();
+            Model.Write(L.T("現在の処理が完了してから終了してください。"));
+            return;
+        }
+        busy = true;
+        host.IsEnabled = false;
+        try { await Model.ShutdownAsync(); }
+        catch (Exception error) { Model.Write(error.Message); }
+        closing = true;
+        tray.Dispose();
+        Close();
+    }
+
+    // Closing the window keeps the backup running in the notification area.
+    private void OnClosing(AppWindow sender, AppWindowClosingEventArgs args)
+    {
+        if (closing) return;
+        args.Cancel = true;
+        sender.Hide();
+        if (trayHintShown) return;
+        trayHintShown = true;
+        tray.Notify(L.T("タスクトレイに常駐しています。終了はアイコンの右クリックから行います。"));
+    }
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr window);
+}

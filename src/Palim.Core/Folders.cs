@@ -1,0 +1,235 @@
+namespace Palim.Core;
+
+public sealed record CatalogData
+{
+    public int SchemaVersion { get; init; } = 1;
+    public List<BackupProfile> Folders { get; init; } = [];
+    /// <summary>Folders taken off the list. Re-adding the same pair reuses its identity and recovery data.</summary>
+    public List<BackupProfile> Removed { get; init; } = [];
+}
+
+/// <summary>The list of backed-up folders, stored in folders.json in the application directory.</summary>
+public sealed class FolderCatalog
+{
+    private readonly string path;
+    private CatalogData data;
+    public string AppDirectory { get; }
+    public IReadOnlyList<BackupProfile> Folders => data.Folders;
+
+    public FolderCatalog(string appDirectory)
+    {
+        AppDirectory = PathSafety.Normalize(appDirectory);
+        path = Path.Combine(AppDirectory, "folders.json");
+        PathSafety.EnsureNoLinks(path);
+        if (File.Exists(path))
+        {
+            data = JsonFiles.Read<CatalogData>(path);
+            if (data.SchemaVersion != 1) throw new SafetyException(L.T("この版では読めないフォルダー一覧です。"));
+            return;
+        }
+        data = new CatalogData();
+        // Version 0.1 kept one folder in settings.json. The old files stay, so going back still works.
+        var old = Path.Combine(AppDirectory, "settings.json");
+        if (!File.Exists(old)) return;
+        PathSafety.EnsureNoLinks(old);
+        var profile = JsonFiles.Read<BackupProfile>(old);
+        data.Folders.Add(profile);
+        var resident = Path.Combine(AppDirectory, "resident.json");
+        var moved = ResumePath(profile.Id);
+        if (File.Exists(resident) && !File.Exists(moved))
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(moved)!);
+            File.Copy(resident, moved);
+        }
+        Save();
+    }
+
+    public string ResumePath(string id) => Path.Combine(AppDirectory, "profiles", id, "resident.json");
+
+    /// <summary>Builds and checks a profile without saving it.</summary>
+    public BackupProfile Propose(string source, string destination, FileFilter filter)
+    {
+        source = PathSafety.Normalize(source);
+        destination = PathSafety.Normalize(destination);
+        var earlier = data.Removed.FirstOrDefault(p => Same(p.SourceDirectory, source) && Same(p.BackupDirectory, destination));
+        var id = earlier?.Id ?? Guid.NewGuid().ToString("N");
+        var profile = new BackupProfile
+        {
+            Id = id, SourceDirectory = source, BackupDirectory = destination, Filter = filter,
+            StateDirectory = Path.Combine(AppDirectory, "profiles", id, "state"),
+            RecoveryDirectory = Path.Combine(AppDirectory, "profiles", id, "recovery")
+        };
+        PathSafety.Validate(profile);
+        foreach (var other in data.Folders)
+        {
+            string[] mine = [source, destination], theirs = [other.SourceDirectory, other.BackupDirectory];
+            if (mine.Any(a => theirs.Any(b => PathSafety.Within(a, b) || PathSafety.Within(b, a))))
+                throw new SafetyException(L.F($"ほかのバックアップと重なっています: {other.SourceDirectory}"));
+        }
+        return profile;
+    }
+
+    public void Add(BackupProfile profile)
+    {
+        data.Removed.RemoveAll(p => p.Id == profile.Id);
+        data.Folders.Add(profile);
+        Save();
+    }
+
+    public void Update(BackupProfile profile)
+    {
+        var index = data.Folders.FindIndex(p => p.Id == profile.Id);
+        if (index < 0) throw new SafetyException(L.T("一覧にないフォルダーです。"));
+        data.Folders[index] = profile;
+        Save();
+    }
+
+    /// <summary>Takes a folder off the list. Copies, settings and recovery data are not deleted.</summary>
+    public void Remove(string id, bool forget = false)
+    {
+        var profile = data.Folders.FirstOrDefault(p => p.Id == id);
+        if (profile == null) return;
+        data.Folders.Remove(profile);
+        if (!forget) data.Removed.Add(profile);
+        Save();
+    }
+
+    private static bool Same(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+    private void Save()
+    {
+        Directory.CreateDirectory(AppDirectory);
+        PathSafety.EnsureSingleLinkForWrite(path);
+        JsonFiles.Write(path, data);
+    }
+}
+
+public enum FolderHealth { NotReady, Copying, UpToDate, Paused, Restoring, NeedsAttention }
+
+/// <summary>One folder at run time: its engine, its watcher and what the user should be told.</summary>
+public sealed class FolderSession : IAsyncDisposable
+{
+    private readonly FolderCatalog catalog;
+    private BackupEngine? engine;
+    private BackupWorker? worker;
+    private volatile CopyProgress? progress;
+
+    public BackupProfile Profile { get; private set; }
+    public string? LoadError { get; private set; }
+    public BackupEngine Engine => engine ?? throw new SafetyException(LoadError ?? L.T("このフォルダーは開けません。"));
+    public BackupStatus? Status => engine?.Status;
+    public CopyProgress? Progress => progress;
+    public bool IsRunning => worker?.IsRunning == true;
+    public string Name => Path.GetFileName(Profile.SourceDirectory) is { Length: > 0 } name ? name : Profile.SourceDirectory;
+    public event Action? Changed;
+    public event Action<string>? Message;
+
+    public FolderSession(FolderCatalog catalog, BackupProfile profile)
+    {
+        this.catalog = catalog;
+        Profile = profile;
+        Open();
+    }
+
+    private void Open()
+    {
+        try
+        {
+            engine = new BackupEngine(Profile);
+            worker = new BackupWorker(engine);
+            engine.Message += Forward;
+            engine.Progress += value => { progress = value; Changed?.Invoke(); };
+            worker.Message += Forward;
+            worker.StatusChanged += () => Changed?.Invoke();
+            LoadError = null;
+        }
+        catch (Exception error) { engine = null; worker = null; LoadError = error.Message; }
+    }
+
+    private void Forward(string message) => Message?.Invoke($"{Name}: {message}");
+
+    public FolderHealth Health
+    {
+        get
+        {
+            if (engine == null) return FolderHealth.NeedsAttention;
+            var status = engine.Status;
+            if (progress != null) return FolderHealth.Copying;
+            if (!status.Initialized) return FolderHealth.NotReady;
+            if (status.Mode == BackupMode.NeedsReview || worker!.LastError != null) return FolderHealth.NeedsAttention;
+            if (status.Mode == BackupMode.Restoring) return FolderHealth.Restoring;
+            if (!worker.IsRunning) return FolderHealth.Paused;
+            // Not "up to date" until the first comparison since starting has finished.
+            return worker.HasSynced ? FolderHealth.UpToDate : FolderHealth.Copying;
+        }
+    }
+
+    public string? Problem => LoadError ?? (engine?.Status.Mode == BackupMode.NeedsReview
+        ? L.T("コピー先がほかで変更されたため、上書きを止めています。") : worker?.LastError);
+
+    public async Task InitializeAndStartAsync()
+    {
+        if (!Engine.Status.Initialized) await Task.Run(() => Engine.InitializeAsync());
+        await StartAsync();
+    }
+
+    public async Task StartAsync()
+    {
+        _ = Engine;
+        await worker!.StartAsync();
+        Remember(true);
+        Changed?.Invoke();
+    }
+
+    public async Task PauseAsync()
+    {
+        _ = Engine;
+        Remember(false);
+        await worker!.StopAsync();
+    }
+
+    /// <summary>Stops copying for this run only; the next launch resumes as before.</summary>
+    public async Task ShutdownAsync()
+    {
+        if (worker != null) await worker.StopAsync();
+    }
+
+    public async Task BeginRestoreAsync()
+    {
+        if (Engine.Status.Mode == BackupMode.Restoring) return;
+        await PauseAsync();
+        await Task.Run(() => Engine.BeginRestoreAsync());
+        Changed?.Invoke();
+    }
+
+    public bool ShouldResume() => engine != null
+        && ResidentPreferences.ShouldResume(catalog.ResumePath(Profile.Id), Profile.Id, engine.Status);
+
+    private void Remember(bool resume)
+    {
+        var path = catalog.ResumePath(Profile.Id);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        ResidentPreferences.Save(path, Profile.Id, resume);
+    }
+
+    public async Task ChangeFilterAsync(FileFilter filter)
+    {
+        var resume = IsRunning;
+        await CloseAsync();
+        Profile = Profile with { Filter = filter };
+        catalog.Update(Profile);
+        Open();
+        if (resume) await StartAsync();
+        Changed?.Invoke();
+    }
+
+    private async Task CloseAsync()
+    {
+        if (worker != null) await worker.DisposeAsync();
+        engine?.Dispose();
+        worker = null;
+        engine = null;
+    }
+
+    public async ValueTask DisposeAsync() => await CloseAsync();
+}

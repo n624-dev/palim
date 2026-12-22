@@ -1,0 +1,154 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+namespace Palim.Core;
+
+public static class PathSafety
+{
+    // The ".msys-backup-" names are the on-disk format of existing copies, so the rename keeps them.
+    public const string MarkerName = ".msys-backup-owner.json";
+
+    public static string Normalize(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path))
+            throw new SafetyException(L.T("絶対パスを指定してください。"));
+        return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+    }
+
+    public static bool Within(string child, string parent)
+    {
+        var inner = ExpandMappedDrive(Normalize(child));
+        var outer = ExpandMappedDrive(Normalize(parent));
+        return string.Equals(inner, outer, StringComparison.OrdinalIgnoreCase)
+            || inner.StartsWith(Path.TrimEndingDirectorySeparator(outer) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Z:\folder and \\server\share\folder can be the same place, so overlap checks compare the latter.
+    private static string ExpandMappedDrive(string path)
+    {
+        if (!OperatingSystem.IsWindows() || path.Length < 2 || path[1] != ':') return path;
+        var share = new char[1024];
+        var length = share.Length;
+        if (WNetGetConnectionW(path[..2], share, ref length) != 0) return path;
+        return new string(share, 0, Array.IndexOf(share, '\0')) + path[2..];
+    }
+
+    public static string Resolve(string root, string relative)
+    {
+        if (string.IsNullOrWhiteSpace(relative) || Path.IsPathRooted(relative)
+            || relative.Split(['/', '\\']).Any(p => p is "" or "." or "..")
+            || relative.Contains(':') || relative.Split(['/', '\\']).Any(p => p.EndsWith(' ') || p.EndsWith('.')))
+            throw new SafetyException(L.F($"不正な相対パスです: {relative}"));
+        if (relative.Split(['/', '\\'])[0].StartsWith(".msys-backup-", StringComparison.OrdinalIgnoreCase))
+            throw new SafetyException(L.F($"アプリの予約名です: {relative}"));
+        var full = Path.GetFullPath(Path.Combine(Normalize(root), relative));
+        if (!Within(full, root)) throw new SafetyException(L.T("パスが対象フォルダー外に出ています。"));
+        EnsureNoLinks(full);
+        return full;
+    }
+
+    public static void Validate(BackupProfile profile)
+    {
+        if (!Guid.TryParseExact(profile.Id, "N", out _)) throw new SafetyException(L.T("プロファイル ID が不正です。"));
+        if (profile.QuietSeconds < 1 || profile.ScanIntervalSeconds < 1)
+            throw new SafetyException(L.T("監視間隔は正の値で指定してください。"));
+        var roots = new[] { profile.SourceDirectory, profile.BackupDirectory, profile.StateDirectory, profile.RecoveryDirectory }
+            .Select(Normalize).ToArray();
+        foreach (var root in roots)
+        {
+            // The root of a drive or of a share is refused, and so are device paths.
+            if (root == Path.TrimEndingDirectorySeparator(Path.GetPathRoot(root)!) || root == Path.GetPathRoot(root)
+                || root.StartsWith(@"\\?\", StringComparison.Ordinal) || root.StartsWith(@"\\.\", StringComparison.Ordinal))
+                throw new SafetyException(L.T("ドライブ全体や共有フォルダーの直下は対象にできません。その中のフォルダーを指定してください。"));
+            EnsureNoLinks(root);
+        }
+        for (var i = 0; i < roots.Length; i++)
+            for (var j = i + 1; j < roots.Length; j++)
+                if (Within(roots[i], roots[j]) || Within(roots[j], roots[i]))
+                    throw new SafetyException(L.T("作業元・コピー先・管理用・退避用フォルダーは、重ならない別の場所にしてください。"));
+    }
+
+    // Cloud placeholders are reparse points too. Accept only Microsoft's cloud tags,
+    // and reject junctions, symlinks and unknown redirection providers, including ancestors.
+    public static void EnsureNoLinks(string path)
+    {
+        var current = Normalize(path);
+        while (!string.IsNullOrEmpty(current))
+        {
+            if (File.Exists(current) || Directory.Exists(current))
+            {
+                var info = Directory.Exists(current) ? (FileSystemInfo)new DirectoryInfo(current) : new FileInfo(current);
+                if (info.LinkTarget != null) throw new SafetyException(L.F($"リンクは対象にできません: {current}"));
+                if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    if (!OperatingSystem.IsWindows() || !IsCloudTag(GetReparseTag(current)))
+                        throw new SafetyException(L.F($"未対応の再解析ポイントです: {current}"));
+                }
+            }
+            else
+            {
+                // File.Exists returns false for dangling links; inspect attributes as well.
+                try
+                {
+                    if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                        throw new SafetyException(L.F($"参照先がないリンクは対象にできません: {current}"));
+                }
+                catch (FileNotFoundException) { }
+                catch (DirectoryNotFoundException) { }
+            }
+            current = Path.GetDirectoryName(current);
+        }
+    }
+
+    public static string DirectoryIdentity(string path)
+    {
+        EnsureNoLinks(path);
+        if (!Directory.Exists(path)) throw new SafetyException(L.F($"フォルダーが見つかりません: {path}"));
+        if (!OperatingSystem.IsWindows()) return new DirectoryInfo(path).CreationTimeUtc.Ticks.ToString();
+        using var handle = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+        if (handle.IsInvalid || !GetFileInformationByHandle(handle, out var data))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return $"{data.VolumeSerialNumber:X8}:{data.FileIndexHigh:X8}{data.FileIndexLow:X8}";
+    }
+
+    public static void EnsureSingleLinkForWrite(string path)
+    {
+        EnsureNoLinks(path);
+        if (!File.Exists(path) || !OperatingSystem.IsWindows()) return;
+        using var handle = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        if (handle.IsInvalid || !GetFileInformationByHandle(handle, out var data))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (data.NumberOfLinks > 1) throw new SafetyException(L.F($"ハードリンクへの上書きは行いません: {path}"));
+    }
+
+    private static bool IsCloudTag(uint tag) => (tag & 0xFFFF0FFF) == 0x9000001A;
+    private static uint GetReparseTag(string path)
+    {
+        using var handle = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+        if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+        var buffer = new byte[16384];
+        if (!DeviceIoControl(handle, 0x000900A8, IntPtr.Zero, 0, buffer, buffer.Length, out _, IntPtr.Zero))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return BitConverter.ToUInt32(buffer);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct HandleInformation
+    {
+        public uint FileAttributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime, LastAccessTime, LastWriteTime;
+        public uint VolumeSerialNumber, FileSizeHigh, FileSizeLow, NumberOfLinks, FileIndexHigh, FileIndexLow;
+    }
+    [DllImport("mpr.dll", CharSet = CharSet.Unicode)]
+    private static extern int WNetGetConnectionW(string localName, [Out] char[] remoteName, ref int length);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out HandleInformation information);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DeviceIoControl(SafeFileHandle handle, uint code, IntPtr input, int inputSize, byte[] output, int outputSize, out int returned, IntPtr overlapped);
+}
