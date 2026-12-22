@@ -194,6 +194,9 @@ public sealed class FolderSession : IAsyncDisposable
         ? L.T("コピー先がほかで変更されたため、上書きを止めています。")
         : worker?.LastError ?? (PendingCount > 0 ? L.F($"{PendingCount} 件のファイルのコピーを保留しています。") : null));
 
+    public Task<IntegrityReport> VerifyIntegrityAsync(IProgress<CopyProgress>? progress = null, CancellationToken token = default) =>
+        Engine.VerifyIntegrityAsync(progress, token);
+
     public async Task InitializeAndStartAsync()
     {
         if (!Engine.Status.Initialized) await Task.Run(() => Engine.InitializeAsync());
