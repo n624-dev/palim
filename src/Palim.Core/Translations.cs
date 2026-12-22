@@ -339,5 +339,11 @@ public static class Translations
         ["未対応の再解析ポイントです: {0}"] = "Unsupported reparse point: {0}",
         ["参照先がないリンクは対象にできません: {0}"] = "A link with no target is not supported: {0}",
         ["ハードリンクへの上書きは行いません: {0}"] = "Hard-linked files are not overwritten: {0}",
+        ["途中で止まった復元があります"] = "A restore stopped partway",
+        ["{0}件中{1}件を戻したところで止まりました。作業元のファイルを確認してください。\n\n復元の記録: {2}"] = "Files restored before it stopped: {1} of {0}. Check the source files.\n\nRestore record: {2}",
+        ["確認した"] = "I have checked",
+        ["途中で止まった引き継ぎがあります"] = "A takeover stopped partway",
+        ["内容を確認"] = "Review",
+        ["作業元に、戻しかけのファイルがあるかもしれません。確認するまで、このフォルダーの自動コピーは始まりません。\n\n作業元: {0}\nコピー先: {1}"] = "The source may contain partly restored files. Automatic copying of this folder stays off until you have checked.\n\nSource: {0}\nDestination: {1}",
     };
 }

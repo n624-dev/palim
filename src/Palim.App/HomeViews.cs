@@ -9,6 +9,26 @@ internal static class HomeViews
 {
     public static UIElement Build(MainWindow window, out Action update)
     {
+        var view = Layout(window, out update);
+        if (window.Model.Catalog.PendingTakeovers is not [var stopped, ..]) return view;
+        // A takeover that stopped partway holds its source until the files have been looked at.
+        var notice = Ui.Card(Ui.Columns(16, (Ui.Text(L.T("途中で止まった引き継ぎがあります")), 0),
+            (Ui.Button(L.T("内容を確認"), () => window.Run(async () =>
+            {
+                if (!await window.AskAsync(L.T("途中で止まった引き継ぎがあります"),
+                        L.F($"作業元に、戻しかけのファイルがあるかもしれません。確認するまで、このフォルダーの自動コピーは始まりません。\n\n作業元: {stopped.SourceDirectory}\nコピー先: {stopped.BackupDirectory}"),
+                        L.T("確認した"))) return;
+                window.Model.Catalog.ConfirmPartialTakeover(stopped);
+                window.ShowHome();
+            }), accent: true), -1)));
+        notice.Margin = new Thickness(32, 12, 32, 0);
+        var grid = new Grid { RowDefinitions = { new RowDefinition { Height = GridLength.Auto }, new RowDefinition() }, Children = { notice, (FrameworkElement)view } };
+        Grid.SetRow((FrameworkElement)view, 1);
+        return grid;
+    }
+
+    private static UIElement Layout(MainWindow window, out Action update)
+    {
         if (window.Model.Sessions.Count == 0) { update = () => { }; return Welcome(window); }
         return window.Model.Ui.Layout switch { "B" => List(window, out update), "C" => Navigation(window, out update), _ => Glance(window, out update) };
     }
@@ -173,7 +193,7 @@ internal static class HomeViews
             if (!await window.AskAsync(L.F($"{session.Name} を一覧から外しますか？"), L.T("自動コピーをやめます。コピー先のファイル、設定、退避データは削除しません。"), L.T("外す"))) return;
             await window.Model.RemoveAsync(session);
             window.ShowHome();
-        }), true);
+        }), status?.Mode != BackupMode.Restoring);
     }
 
     private static (UIElement Card, Action Update) FolderCard(MainWindow window, FolderSession session)

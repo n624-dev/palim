@@ -67,6 +67,7 @@ public sealed class AppModel
 
     public async Task RemoveAsync(FolderSession session, bool forget = false)
     {
+        Catalog.EnsureCanRemove(session.Profile.Id);
         if (session.IsRunning) await session.PauseAsync();
         await session.DisposeAsync();
         Sessions.Remove(session);

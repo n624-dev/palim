@@ -146,6 +146,14 @@ internal static class RestoreView
 
     internal static async Task FinishAsync(MainWindow window, FolderSession session)
     {
+        // A restore that stopped partway stays open until its result has been looked at.
+        foreach (var stopped in session.Engine.Status.PendingRestores)
+        {
+            if (!await window.AskAsync(L.T("途中で止まった復元があります"),
+                    L.F($"{stopped.Total}件中{stopped.Applied}件を戻したところで止まりました。作業元のファイルを確認してください。\n\n復元の記録: {stopped.ReceiptPath}"),
+                    L.T("確認した"))) return;
+            await session.Engine.ConfirmPartialRestoreAsync(stopped);
+        }
         try { await Task.Run(() => session.Engine.CompleteRestoreAsync()); }
         catch (SafetyException error)
         {
