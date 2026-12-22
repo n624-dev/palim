@@ -1,0 +1,192 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace Palim.Core;
+
+public enum HistoryKind { Added, Updated, DeletedAtSource, Restored, Reconciled }
+
+// Hash and Length describe the resulting version (the retained copy for a deletion).
+// Imported rows describe the preserved file itself, since the outcome is unknown.
+public sealed record HistoryEntry(DateTimeOffset TimeUtc, string RelativePath, HistoryKind Kind,
+    string? Hash, long Length, string? PreservedPath, string? PreservedHash);
+
+public sealed partial class BackupEngine
+{
+    private static readonly JsonSerializerOptions JournalOptions = new(JsonFiles.Options) { WriteIndented = false };
+    private string JournalPath => Path.Combine(profile.StateDirectory, "history.jsonl");
+
+    public async Task<IReadOnlyList<HistoryEntry>> ReadHistoryAsync(string? relativePath = null, CancellationToken token = default)
+    {
+        await gate.WaitAsync(token);
+        try
+        {
+            EnsureJournal(token);
+            var entries = new List<HistoryEntry>();
+            foreach (var line in File.ReadLines(JournalPath))
+            {
+                token.ThrowIfCancellationRequested();
+                try
+                {
+                    var entry = JsonSerializer.Deserialize<HistoryEntry>(line, JournalOptions);
+                    if (entry != null && !string.IsNullOrWhiteSpace(entry.RelativePath) && Enum.IsDefined(entry.Kind)
+                        && (relativePath == null || SamePath(entry.RelativePath, relativePath)))
+                        entries.Add(entry);
+                }
+                catch (JsonException) { } // A crash fragment may remain between good lines after restart.
+            }
+            entries.Reverse();
+            return entries.OrderByDescending(e => e.TimeUtc).ToArray();
+        }
+        finally { gate.Release(); }
+    }
+
+    private static bool SamePath(string left, string right) =>
+        string.Equals(left.Replace('\\', '/'), right.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase);
+
+    public string? GetPreservedPath(HistoryEntry entry)
+    {
+        if (entry.PreservedPath == null || string.IsNullOrEmpty(entry.PreservedHash)) return null;
+        var parts = entry.PreservedPath.Split(['/', '\\'], 2);
+        if (parts.Length != 2 || !TryFolder(parts[0], out var kind, out _) || kind != entry.Kind
+            || !SamePath(parts[1], entry.RelativePath)) return null;
+        var root = PathSafety.Resolve(profile.RecoveryDirectory, parts[0]);
+        var path = PathSafety.Resolve(root, entry.RelativePath);
+        PathSafety.EnsureSingleLinkForWrite(path);
+        return File.Exists(path) ? path : null;
+    }
+
+    public async Task<RestorePlan> PrepareHistoryRestoreAsync(HistoryEntry entry, CancellationToken token = default)
+    {
+        if (GetPreservedPath(entry) == null)
+            throw new SafetyException(L.T("退避した履歴ファイルが見つかりません。"));
+        var folder = entry.PreservedPath!.Split(['/', '\\'], 2)[0];
+        return await PrepareAsync([entry.RelativePath], PathSafety.Resolve(profile.RecoveryDirectory, folder),
+            entry.PreservedHash, token);
+    }
+
+    private void Record(string relative, HistoryKind kind, string? hash, long length,
+        string? preserved = null, string? preservedHash = null)
+    {
+        var entry = new HistoryEntry(DateTimeOffset.UtcNow, relative, kind, hash, length,
+            preserved == null ? null : Path.GetRelativePath(profile.RecoveryDirectory, preserved), preservedHash);
+        PathSafety.EnsureSingleLinkForWrite(JournalPath);
+        using var stream = new FileStream(JournalPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
+        if (stream.Length > 0)
+        {
+            stream.Seek(-1, SeekOrigin.End);
+            if (stream.ReadByte() != '\n') stream.WriteByte((byte)'\n');
+        }
+        WriteEntry(stream, entry);
+        stream.Flush(true);
+    }
+
+    private static void WriteEntry(Stream stream, HistoryEntry entry)
+    {
+        JsonSerializer.Serialize(stream, entry, JournalOptions);
+        stream.WriteByte((byte)'\n');
+    }
+
+    // Publish the import atomically before preserving new versions.
+    private void EnsureJournal(CancellationToken token)
+    {
+        PathSafety.EnsureSingleLinkForWrite(JournalPath);
+        if (File.Exists(JournalPath)) return;
+        var temporary = JournalPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                foreach (var entry in ImportHistory(token)) WriteEntry(stream, entry);
+                stream.Flush(true);
+            }
+            File.Move(temporary, JournalPath);
+        }
+        finally { File.Delete(temporary); }
+    }
+
+    private IEnumerable<HistoryEntry> ImportHistory(CancellationToken token)
+    {
+        PathSafety.EnsureNoLinks(profile.RecoveryDirectory);
+        if (!Directory.Exists(profile.RecoveryDirectory)) yield break;
+        foreach (var folder in Directory.EnumerateDirectories(profile.RecoveryDirectory))
+        {
+            token.ThrowIfCancellationRequested();
+            if (!TryFolder(Path.GetFileName(folder), out var kind, out var time)) continue;
+            foreach (var file in PreservedFiles(folder))
+            {
+                token.ThrowIfCancellationRequested();
+                var relative = Path.GetRelativePath(folder, file);
+                try { PathSafety.EnsureSingleLinkForWrite(file); }
+                catch (SafetyException) { continue; }
+                using var input = FileInventory.OpenStable(PathSafety.Resolve(folder, relative));
+                var hash = FileInventory.Hash(input);
+                yield return new HistoryEntry(time, relative, kind, hash, input.Length,
+                    Path.GetRelativePath(profile.RecoveryDirectory, file), hash);
+            }
+        }
+    }
+
+    private static bool TryFolder(string name, out HistoryKind kind, out DateTimeOffset time)
+    {
+        var match = Regex.Match(name, @"\A(initial-source|backup-before-update|source-before-restore-[a-fA-F0-9]{32}"
+            + @"|source-write-rollback|destination-before-reconcile)-(\d{8}-\d{6})-[a-fA-F0-9]{32}\z");
+        kind = match.Groups[1].Value switch
+        {
+            "initial-source" => HistoryKind.Added,
+            "backup-before-update" => HistoryKind.Updated,
+            "destination-before-reconcile" => HistoryKind.Reconciled,
+            _ => HistoryKind.Restored
+        };
+        return DateTimeOffset.TryParseExact(match.Groups[2].Value, "yyyyMMdd-HHmmss",
+            CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out time);
+    }
+
+    private static IEnumerable<string> PreservedFiles(string folder)
+    {
+        if ((File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0) yield break;
+        PathSafety.EnsureNoLinks(folder);
+        var options = new EnumerationOptions
+        {
+            RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false
+        };
+        foreach (var path in Directory.EnumerateFiles(folder, "*", options))
+            if (!Path.GetRelativePath(folder, path).StartsWith(".msys-backup-", StringComparison.OrdinalIgnoreCase))
+                yield return path;
+    }
+
+    private void PurgeCopyStages()
+    {
+        try
+        {
+            if (!Directory.Exists(profile.RecoveryDirectory)) return;
+            foreach (var folder in Directory.EnumerateDirectories(profile.RecoveryDirectory))
+                if (Path.GetFileName(folder).StartsWith("copy-stage-", StringComparison.Ordinal))
+                    RemoveStage(folder);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+    }
+
+    // A locked file or link can leave a stage behind. Retry on the next launch.
+    private static void RemoveStage(string folder)
+    {
+        try
+        {
+            if ((File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0) return;
+            PathSafety.EnsureNoLinks(folder);
+            foreach (var path in Directory.EnumerateFileSystemEntries(folder))
+            {
+                var attributes = File.GetAttributes(path);
+                if ((attributes & FileAttributes.ReparsePoint) != 0) continue;
+                if ((attributes & FileAttributes.Directory) != 0) RemoveStage(path);
+                else
+                {
+                    PathSafety.EnsureSingleLinkForWrite(path);
+                    File.Delete(path);
+                }
+            }
+            Directory.Delete(folder);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { }
+    }
+}

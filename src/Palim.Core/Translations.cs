@@ -4,6 +4,7 @@ public static class Translations
 {
     public static readonly IReadOnlyDictionary<string, string> English = new Dictionary<string, string>(StringComparer.Ordinal)
     {
+        ["退避した履歴ファイルが見つかりません。"] = "The preserved history file is unavailable.",
         // Home
         ["バックアップするフォルダーを追加しましょう"] = "Add a folder to back up",
         ["＋ フォルダーを追加"] = "+ Add folder",
