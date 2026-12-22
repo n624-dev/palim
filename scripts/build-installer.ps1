@@ -34,7 +34,7 @@ foreach ($arch in 'x64', 'arm64') {
     Copy-Item -LiteralPath (Join-Path $sdk 'license.txt') -Destination (Join-Path $licenses 'WindowsAppSDK-license.txt')
     Copy-Item -LiteralPath (Join-Path $sdk 'NOTICE.txt') -Destination (Join-Path $licenses 'WindowsAppSDK-NOTICE.txt')
     Copy-Item -LiteralPath (Join-Path (Split-Path $compiler) 'license.txt') -Destination (Join-Path $licenses 'InnoSetup.txt')
-    Copy-Item -LiteralPath (Join-Path $root 'packaging/FluentIcons-license.txt') -Destination $licenses
+    Copy-Item -LiteralPath (Join-Path $root 'packaging/MaterialSymbols-license.txt') -Destination $licenses
     & $compiler "/DAppVersion=$Version" "/DTargetArch=$arch" "/DPublishDir=$payload" "/DOutputDir=$output" (Join-Path $root 'packaging/palim.iss')
     if ($LASTEXITCODE -ne 0) { throw "Installer compilation failed for $arch." }
     Compress-Archive -Path (Join-Path $payload '*') -DestinationPath (Join-Path $output "palim-$Version-$arch.zip") -Force
