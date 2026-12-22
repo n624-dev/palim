@@ -1,0 +1,16 @@
+version: 2
+updates:
+  - package-ecosystem: nuget
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      # These packages depend on each other's exact versions, so they move together.
+      windows-app-sdk:
+        patterns:
+          - "Microsoft.WindowsAppSDK*"
+          - "Microsoft.Windows.SDK.BuildTools"
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
