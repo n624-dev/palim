@@ -188,6 +188,7 @@ public sealed partial class BackupEngine : IDisposable
             var held = new PendingSet(state.PendingFiles, keepPrevious: true);
             ValidateDestination(held: held);
             state.PendingFiles = held.Files;
+            lastFullScanUtc = null;
             state.Mode = BackupMode.Running;
             state.Notice = null;
             Save();
@@ -205,7 +206,7 @@ public sealed partial class BackupEngine : IDisposable
         finally { gate.Release(); }
     }
 
-    public async Task<ScanResult> SyncAsync(CancellationToken token = default)
+    private async Task<ScanResult> SyncCoreAsync(bool force, CancellationToken token)
     {
         await gate.WaitAsync(token);
         try
@@ -214,8 +215,10 @@ public sealed partial class BackupEngine : IDisposable
             ValidateRoots(true);
             Progress?.Invoke(new CopyProgress(0, 0, null));
             var held = new PendingSet(state.PendingFiles);
-            var inventory = FileInventory.Read(profile.SourceDirectory, token, profile.Filter, held);
-            ValidateDestination(held: held);
+            var full = BeginScan(force);
+            var hashes = new ScanHashes(state.Files);
+            var inventory = FileInventory.Read(profile.SourceDirectory, token, profile.Filter, held, hashes);
+            ValidateDestination(held: held, useCache: true);
             // Unmanaged collisions must be checked before any update in this scan.
             foreach (var file in inventory.Files.Values)
                 if (!state.Files.ContainsKey(file.RelativePath))
@@ -238,9 +241,10 @@ public sealed partial class BackupEngine : IDisposable
                 {
                     Progress?.Invoke(new CopyProgress(copied, pending, file.RelativePath));
                     var stage = NewRecoveryFolder("copy-stage");
+                    record = new FileRecord { BackupHash = file.Hash, Length = file.Length };
                     if (FileInventory.TryCapture(profile.SourceDirectory, file.RelativePath, stage, file.Hash, held) == null
                         || !WriteVerified(PathSafety.Resolve(stage, file.RelativePath), profile.BackupDirectory,
-                            existing, file.Hash, "backup-before-update", file.RelativePath, out var previous, held))
+                            existing, file.Hash, "backup-before-update", file.RelativePath, out var previous, held, record))
                     {
                         RemoveStage(stage);
                         continue;
@@ -250,19 +254,23 @@ public sealed partial class BackupEngine : IDisposable
                         file.Hash, file.Length, previous, existing);
                     copied++;
                     changes.Add(new FileChange(file.RelativePath, existing == null ? "新規コピー" : "更新", file.Hash, existing));
-                    record = new FileRecord { BackupHash = file.Hash, Length = file.Length, LastCopiedUtc = DateTimeOffset.UtcNow };
+                    record.LastCopiedUtc = DateTimeOffset.UtcNow;
+                    hashes.ConfirmSource(file.RelativePath, record);
                     state.Files[file.RelativePath] = record;
                     Save(); // Each completed file is committed; a crash cannot silently skip an update.
+                    continue;
                 }
-                else if (record == null || record.DeletedFromSourceUtc != null)
+                if (record == null || record.DeletedFromSourceUtc != null)
                 {
                     Record(file.RelativePath, HistoryKind.Added, file.Hash, file.Length);
                     state.Files[file.RelativePath] = new FileRecord { BackupHash = file.Hash, Length = file.Length, LastCopiedUtc = DateTimeOffset.UtcNow };
                 }
+                hashes.ConfirmSource(file.RelativePath, state.Files[file.RelativePath]);
             }
             foreach (var (relative, record) in state.Files)
                 if (!inventory.Files.ContainsKey(relative) && !held.Contains(relative))
                 {
+                    record.SourceStamp = null;
                     if (inventory.Scan.IsExcluded(relative, record.Length)) // Excluded is not deleted.
                     {
                         record.DeletedFromSourceUtc = null;
@@ -280,6 +288,7 @@ public sealed partial class BackupEngine : IDisposable
             state.LastScanUtc = DateTimeOffset.UtcNow;
             state.Notice = L.T("ローカルコピーの照合完了。クラウドに同期する場合は、同期の状態も確認してください。");
             FinishScan(held);
+            if (full) lastFullScanUtc = state.LastScanUtc;
             Log(state.PendingFiles.Count > 0 ? state.Notice! : L.F($"照合完了: コピー {copied} 件、削除済み保持 {state.Files.Values.Count(f => f.DeletedFromSourceUtc != null)} 件。"));
             return new ScanResult(changes, copied, state.Files.Values.Count(f => f.DeletedFromSourceUtc != null), state.LastScanUtc.Value);
         }
@@ -387,6 +396,7 @@ public sealed partial class BackupEngine : IDisposable
                     // Acknowledge only the exact destination version chosen for restoration.
                     if (state.Files.TryGetValue(item.RelativePath, out var record))
                     {
+                        record.SourceStamp = record.DestinationStamp = null;
                         var destinationHash = FileInventory.HashIfExists(PathSafety.Resolve(profile.BackupDirectory, item.RelativePath));
                         if (destinationHash == item.StagedHash)
                         {
@@ -459,6 +469,7 @@ public sealed partial class BackupEngine : IDisposable
                 var preserved = hash == null ? null : PathSafety.Resolve(recovery, relative);
                 var length = preserved == null ? 0 : new FileInfo(preserved).Length;
                 Record(relative, HistoryKind.Reconciled, hash, length, preserved, hash);
+                state.Files[relative].SourceStamp = state.Files[relative].DestinationStamp = null;
                 state.Files[relative].BackupHash = hash;
                 state.Files[relative].Length = length;
             }
@@ -501,11 +512,11 @@ public sealed partial class BackupEngine : IDisposable
         Save();
     }
 
-    private bool TryDestinationHash(string relative, PendingSet? held, out string? hash)
+    private bool TryDestinationHash(string relative, PendingSet? held, out string? hash, FileRecord? cached = null)
     {
         try
         {
-            hash = FileInventory.HashIfExists(PathSafety.Resolve(profile.BackupDirectory, relative));
+            hash = FileInventory.HashIfExists(PathSafety.Resolve(profile.BackupDirectory, relative), cached);
             return true;
         }
         catch (Exception error) when (held != null && held.Record(relative, error))
@@ -522,10 +533,10 @@ public sealed partial class BackupEngine : IDisposable
         return hash;
     }
 
-    private void ValidateDestination(bool enterReview = true, PendingSet? held = null)
+    private void ValidateDestination(bool enterReview = true, PendingSet? held = null, bool useCache = false)
     {
         foreach (var (relative, record) in state.Files)
-            if (TryDestinationHash(relative, held, out var hash) && hash != record.BackupHash)
+            if (TryDestinationHash(relative, held, out var hash, useCache ? record : null) && hash != record.BackupHash)
             {
                 var message = L.F($"コピー先が変更・削除されています。上書きしません: {relative}");
                 if (enterReview) Review(message);
@@ -555,7 +566,7 @@ public sealed partial class BackupEngine : IDisposable
     }
 
     private bool WriteVerified(string stagedFile, string destinationRoot, string? expectedHash, string newHash,
-        string purpose, string relative, out string? previous, PendingSet? held = null)
+        string purpose, string relative, out string? previous, PendingSet? held = null, FileRecord? copied = null)
     {
         using var input = FileInventory.OpenStable(stagedFile);
         if (FileInventory.Hash(input) != newHash) throw new SafetyException(L.T("コピー元の退避データが一致しません。"));
@@ -590,6 +601,7 @@ public sealed partial class BackupEngine : IDisposable
             input.CopyTo(output);
             output.SetLength(input.Length);
             output.Flush(true);
+            if (copied != null) copied.DestinationStamp = FileStamp.Read(output);
             if (FileInventory.Hash(output) != newHash) throw new SafetyException(L.T("コピー後の照合に失敗しました。"));
         }
         catch

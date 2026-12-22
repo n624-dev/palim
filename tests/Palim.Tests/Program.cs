@@ -7,6 +7,97 @@ Directory.CreateDirectory(root);
 var failures = new List<string>();
 var tests = new (string Name, Func<Task> Run)[]
 {
+    ("Fast sync reuses matching stamps but preview and full sync read actual content", async () =>
+    {
+        using var fixture = new Fixture(root);
+        const string name = "sample.txt";
+        fixture.Write(name, "first");
+        await fixture.Engine.InitializeAsync();
+        await fixture.Engine.ResumeAsync();
+        await fixture.Engine.SyncAsync();
+        var path = Path.Combine(fixture.Profile.StateDirectory, "state.json");
+        var record = JsonFiles.Read<BackupState>(path).Files[name];
+        var time = File.GetLastWriteTimeUtc(fixture.Source(name));
+        Equal(new FileStamp(5, time), record.SourceStamp);
+        Equal(new FileStamp(5, File.GetLastWriteTimeUtc(fixture.Backup(name))), record.DestinationStamp);
+        fixture.Write(name, "other");
+        File.SetLastWriteTimeUtc(fixture.Source(name), time);
+        Equal(0, (await fixture.Engine.SyncAsync()).Copied);
+        var preview = (await fixture.Engine.PreviewAsync()).Single();
+        True(preview.SourceHash != preview.BackupHash);
+        Equal(1, (await fixture.Engine.FullSyncAsync()).Copied);
+        Equal("other", fixture.ReadBackup(name));
+        fixture.Write(name, "third");
+        File.SetLastWriteTimeUtc(fixture.Source(name), time.AddMinutes(1));
+        Equal(1, (await fixture.Engine.SyncAsync()).Copied);
+        fixture.Write(name, "longer");
+        File.SetLastWriteTimeUtc(fixture.Source(name), time.AddMinutes(1));
+        Equal(1, (await fixture.Engine.SyncAsync()).Copied);
+    }),
+    ("Cached destination cannot authorize an overwrite and full sync detects hidden edits", async () =>
+    {
+        using var fixture = new Fixture(root);
+        const string name = "sample.txt";
+        fixture.Write(name, "first");
+        await fixture.Engine.InitializeAsync();
+        await fixture.Engine.ResumeAsync();
+        await fixture.Engine.SyncAsync();
+        var time = File.GetLastWriteTimeUtc(fixture.Backup(name));
+        fixture.WriteBackup(name, "other");
+        File.SetLastWriteTimeUtc(fixture.Backup(name), time);
+        Equal(0, (await fixture.Engine.SyncAsync()).Copied);
+        fixture.Write(name, "changed");
+        await Throws(() => fixture.Engine.SyncAsync());
+        Equal("other", fixture.ReadBackup(name));
+        await Throws(() => fixture.Engine.FullSyncAsync());
+        Equal(BackupMode.NeedsReview, fixture.Engine.Status.Mode);
+        await fixture.Engine.PreserveDestinationAndReconcileAsync();
+        await fixture.Engine.ResumeAsync();
+        Equal(1, (await fixture.Engine.SyncAsync()).Copied);
+        Equal("changed", fixture.ReadBackup(name));
+    }),
+    ("State without file stamps loads and rebuilds metadata from content", async () =>
+    {
+        using var fixture = new Fixture(root);
+        const string name = "sample.txt";
+        fixture.Write(name, "first");
+        await fixture.Engine.InitializeAsync();
+        var path = Path.Combine(fixture.Profile.StateDirectory, "state.json");
+        var state = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path))!;
+        var file = state["Files"]![name]!.AsObject();
+        file.Remove("SourceStamp");
+        file.Remove("DestinationStamp");
+        File.WriteAllText(path, state.ToJsonString());
+        fixture.Reopen();
+        fixture.Write(name, "other");
+        await fixture.Engine.ResumeAsync();
+        Equal(1, (await fixture.Engine.SyncAsync()).Copied);
+        Equal("other", fixture.ReadBackup(name));
+        var record = JsonFiles.Read<BackupState>(path).Files[name];
+        True(record.SourceStamp != null && record.DestinationStamp != null);
+    }),
+    ("Restart and daily scans ignore matching metadata", async () =>
+    {
+        using var fixture = new Fixture(root);
+        const string name = "sample.txt";
+        fixture.Write(name, "first");
+        await fixture.Engine.InitializeAsync();
+        await fixture.Engine.ResumeAsync();
+        await fixture.Engine.SyncAsync();
+        var time = File.GetLastWriteTimeUtc(fixture.Source(name));
+        fixture.Write(name, "other");
+        File.SetLastWriteTimeUtc(fixture.Source(name), time);
+        fixture.Reopen();
+        await fixture.Engine.ResumeAsync();
+        Equal(1, (await fixture.Engine.SyncAsync()).Copied);
+        fixture.Write(name, "third");
+        File.SetLastWriteTimeUtc(fixture.Source(name), time);
+        typeof(BackupEngine).GetField("lastFullScanUtc",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .SetValue(fixture.Engine, DateTimeOffset.UtcNow.AddDays(-1));
+        Equal(1, (await fixture.Engine.SyncAsync()).Copied);
+        Equal("third", fixture.ReadBackup(name));
+    }),
     ("Copy stages are temporary and startup cleanup is confined to direct stages", async () =>
     {
         using var fixture = new Fixture(root);
