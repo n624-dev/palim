@@ -29,8 +29,17 @@ internal static class SettingsView
             return Task.CompletedTask;
         });
 
+        var mcp = new ComboBox { Header = L.T("AI（MCP）に許可する操作"), MinWidth = 200 };
+        foreach (var label in new[] { L.T("読み取り"), L.T("読み取りと書き込み"), L.T("読み取り・書き込み・実行") }) mcp.Items.Add(label);
+        mcp.SelectedIndex = (int)window.Model.Catalog.McpPermission;
+        mcp.SelectionChanged += (_, _) => window.Run(() =>
+        {
+            window.Model.Catalog.McpPermission = (McpPermission)mcp.SelectedIndex;
+            return Task.CompletedTask;
+        });
+
         window.Show(Ui.Scroll(Ui.Stack(14, Ui.Text(L.T("設定"), "Title"), Ui.Card(layout), Ui.Card(autostart),
-            Ui.Card(sensitivity), Ui.Card(Retention(window)),
+            Ui.Card(sensitivity), Ui.Card(Retention(window)), Ui.Card(mcp),
             Ui.Button(L.T("戻る"), window.ShowHome))));
     }
 

@@ -52,7 +52,8 @@ internal static class HistoryView
         };
         restore.Click += (_, _) => window.Run(async () =>
         {
-            if (Chosen() is { } entry) await RestoreAsync(window, session, entry);
+            if (Chosen() is { } entry)
+                await RestoreView.ApplyPreparedAsync(window, session, () => session.Engine.PrepareHistoryRestoreAsync(entry));
         });
         Filter();
 
@@ -66,32 +67,6 @@ internal static class HistoryView
         }
         window.Show(grid);
     });
-
-    private static async Task RestoreAsync(MainWindow window, FolderSession session, HistoryEntry entry)
-    {
-        var running = session.IsRunning;
-        var entered = session.Status?.Mode != BackupMode.Restoring;
-        await session.BeginRestoreAsync();
-        var applied = false;
-        try
-        {
-            var plan = await Task.Run(() => session.Engine.PrepareHistoryRestoreAsync(entry));
-            if (!await window.AskAsync(L.F($"{plan.Items.Count}件を戻します。大丈夫ですか？"), RestoreView.Review(plan), L.T("退避して戻す"))) return;
-            var receipt = await Task.Run(() => session.Engine.ApplyRestoreAsync(plan));
-            applied = true;
-            window.Model.Write(L.F($"{session.Name}: 復元前のファイル: {receipt.OriginalDirectory}"));
-        }
-        finally
-        {
-            // Cancelling leaves the folder as it was.
-            if (!applied && entered)
-            {
-                await Task.Run(() => session.Engine.CompleteRestoreAsync());
-                if (running) await session.StartAsync();
-            }
-        }
-        await RestoreView.FinishAsync(window, session);
-    }
 
     private static string Label(HistoryKind kind) => kind switch
     {

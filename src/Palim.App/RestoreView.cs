@@ -88,6 +88,33 @@ internal static class RestoreView
         window.Show(grid);
     }
 
+    /// <summary>One prepared restore from history or a snapshot, with the same confirmation and recovery copies.</summary>
+    internal static async Task ApplyPreparedAsync(MainWindow window, FolderSession session, Func<Task<RestorePlan>> prepare)
+    {
+        var running = session.IsRunning;
+        var entered = session.Status?.Mode != BackupMode.Restoring;
+        await session.BeginRestoreAsync();
+        var applied = false;
+        try
+        {
+            var plan = await Task.Run(prepare);
+            if (!await window.AskAsync(L.F($"{plan.Items.Count}件を戻します。大丈夫ですか？"), Review(plan), L.T("退避して戻す"))) return;
+            var receipt = await Task.Run(() => session.Engine.ApplyRestoreAsync(plan));
+            applied = true;
+            window.Model.Write(L.F($"{session.Name}: 復元前のファイル: {receipt.OriginalDirectory}"));
+        }
+        finally
+        {
+            // Cancelling leaves the folder as it was.
+            if (!applied && entered)
+            {
+                await Task.Run(() => session.Engine.CompleteRestoreAsync());
+                if (running) await session.StartAsync();
+            }
+        }
+        await FinishAsync(window, session);
+    }
+
     // The engine describes what a copy would do; here the question is how the two sides differ.
     private static string Label(string action) => action switch
     {
