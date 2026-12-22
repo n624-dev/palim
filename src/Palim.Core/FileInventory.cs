@@ -5,6 +5,7 @@ namespace Palim.Core;
 public sealed record FileInventory(IReadOnlyDictionary<string, SnapshotFile> Files, IReadOnlyList<string> Directories)
 {
     public IReadOnlyList<PendingFile> PendingFiles { get; init; } = [];
+    internal SourceScan Scan { get; private init; } = new(new FileFilter());
 
     public static FileInventory Read(string root, CancellationToken cancellationToken = default, FileFilter? filter = null) =>
         Read(root, cancellationToken, filter, new PendingSet([]));
@@ -18,44 +19,31 @@ public sealed record FileInventory(IReadOnlyDictionary<string, SnapshotFile> Fil
         var files = new Dictionary<string, SnapshotFile>(StringComparer.OrdinalIgnoreCase);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var directories = new List<string>();
-        var pending = new Stack<string>();
-        pending.Push(root);
-        while (pending.TryPop(out var directory))
+        var scan = new SourceScan(filter);
+        foreach (var (entry, relative, excluded) in scan.Walk(root, false, cancellationToken))
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            PathSafety.EnsureNoLinks(directory);
-            // Do not ignore access errors. An incomplete scan must never be interpreted as deletion.
-            foreach (var entry in new DirectoryInfo(directory).EnumerateFileSystemInfos().OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase))
+            if (entry is DirectoryInfo)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var relative = Path.GetRelativePath(root, entry.FullName);
-                if (entry is DirectoryInfo)
-                {
-                    PathSafety.Resolve(root, relative);
-                    if (filter.SkipsFolder(entry.Name)) continue;
-                    directories.Add(relative);
-                    pending.Push(entry.FullName);
-                }
-                else
-                {
-                    var included = filter.Includes(relative);
-                    if (included && !seen.Add(relative))
-                        throw new SafetyException(L.F($"大文字小文字だけが異なる重複ファイルです: {relative}"));
-                    try
-                    {
-                        var path = PathSafety.Resolve(root, relative);
-                        if (!included) continue;
-                        using var input = OpenStable(path);
-                        files.Add(relative, new SnapshotFile(relative, Hash(input), input.Length));
-                    }
-                    catch (Exception error) when (included && held.Record(relative, error)) { }
-                }
+                PathSafety.Resolve(root, relative);
+                if (!excluded) directories.Add(relative);
+                continue;
             }
+            if (!excluded && !seen.Add(relative))
+                throw new SafetyException(L.F($"大文字小文字だけが異なる重複ファイルです: {relative}"));
+            try
+            {
+                var path = PathSafety.Resolve(root, relative);
+                if (excluded) continue;
+                using var input = OpenStable(path);
+                if (scan.TooLarge(relative, input.Length)) continue;
+                files.Add(relative, new SnapshotFile(relative, Hash(input), input.Length));
+            }
+            catch (Exception error) when (!excluded && held.Record(relative, error)) { }
         }
         // "Only these" would otherwise mirror every empty folder.
         if (filter.Mode == FilterMode.Only)
             directories = directories.Where(d => seen.Any(f => f.StartsWith(d + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))).ToList();
-        return new FileInventory(files, directories) { PendingFiles = held.Files };
+        return new FileInventory(files, directories) { PendingFiles = held.Files, Scan = scan };
     }
 
     public static FileStream OpenStable(string path)
@@ -140,5 +128,72 @@ internal sealed class PendingSet
         var since = prior.GetValueOrDefault(relative)?.SinceUtc ?? DateTimeOffset.UtcNow;
         current.TryAdd(relative, new PendingFile(relative, reason, since));
         return true;
+    }
+}
+
+internal sealed class SourceScan(FileFilter filter)
+{
+    private readonly GitIgnore ignore = new();
+    private readonly HashSet<string> oversized = new(StringComparer.OrdinalIgnoreCase);
+
+    public bool TooLarge(string relative, long length)
+    {
+        if (length > filter.MaxFileSizeBytes)
+        {
+            oversized.Add(relative);
+            return true;
+        }
+        return false;
+    }
+
+    // A missing tracked file may also be under a now-ignored, unvisited directory.
+    public bool IsExcluded(string relative, long previousLength)
+    {
+        if (!filter.Includes(relative) || oversized.Contains(relative) || previousLength > filter.MaxFileSizeBytes) return true;
+        if (!filter.UseGitIgnore) return false;
+        for (var parent = Path.GetDirectoryName(relative); !string.IsNullOrEmpty(parent); parent = Path.GetDirectoryName(parent))
+            if (ignore.Ignores(parent, true)) return true;
+        return ignore.Ignores(relative, false);
+    }
+
+    public IEnumerable<(FileSystemInfo Info, string Relative, bool Excluded)> Walk(string root, bool summary, CancellationToken token)
+    {
+        var pending = new Stack<(string Path, bool Skipped)>();
+        pending.Push((root, false));
+        while (pending.TryPop(out var directory))
+        {
+            token.ThrowIfCancellationRequested();
+            PathSafety.EnsureNoLinks(directory.Path);
+            // Never suppress enumeration or rule-file errors. A partial scan cannot establish deletions.
+            var entries = new DirectoryInfo(directory.Path).EnumerateFileSystemInfos()
+                .OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase).ToArray();
+            if (filter.UseGitIgnore && !directory.Skipped)
+                foreach (var file in entries.OfType<FileInfo>())
+                    if (file.Name.Equals(".gitignore", StringComparison.OrdinalIgnoreCase))
+                        ignore.Load(root, file, token);
+
+            foreach (var entry in entries)
+            {
+                token.ThrowIfCancellationRequested();
+                var relative = Path.GetRelativePath(root, entry.FullName);
+                if (entry is DirectoryInfo)
+                {
+                    var skipped = directory.Skipped || filter.SkipsFolder(entry.Name) || ignore.Ignores(relative, true);
+                    // Never follow a link while only counting; copying rejects it with a message.
+                    if (summary && entry.LinkTarget != null)
+                    {
+                        if (!skipped) throw new SafetyException(L.F($"リンクは対象にできません: {entry.FullName}"));
+                    }
+                    else if (summary || !skipped) pending.Push((entry.FullName, skipped));
+                    yield return (entry, relative, skipped);
+                }
+                else
+                {
+                    var excluded = directory.Skipped || !filter.Includes(relative) || ignore.Ignores(relative, false)
+                        || (filter.MaxFileSizeBytes != null && TooLarge(relative, ((FileInfo)entry).Length));
+                    yield return (entry, relative, excluded);
+                }
+            }
+        }
     }
 }

@@ -88,7 +88,7 @@ public sealed partial class BackupEngine : IDisposable
             }
             foreach (var (relative, record) in state.Files)
                 if (!source.Files.ContainsKey(relative) && !held.Contains(relative) && TryDestinationHash(relative, held, out _))
-                    changes.Add(new FileChange(relative, profile.Filter.Includes(relative) ? "削除済み・バックアップ保持" : "対象外・バックアップ保持", null, record.BackupHash));
+                    changes.Add(new FileChange(relative, source.Scan.IsExcluded(relative, record.Length) ? "対象外・バックアップ保持" : "削除済み・バックアップ保持", null, record.BackupHash));
             AddPendingChanges(changes, held);
             return changes;
         }
@@ -263,7 +263,11 @@ public sealed partial class BackupEngine : IDisposable
             foreach (var (relative, record) in state.Files)
                 if (!inventory.Files.ContainsKey(relative) && !held.Contains(relative))
                 {
-                    if (!profile.Filter.Includes(relative)) continue; // Filtered out is not deleted.
+                    if (inventory.Scan.IsExcluded(relative, record.Length)) // Excluded is not deleted.
+                    {
+                        record.DeletedFromSourceUtc = null;
+                        continue;
+                    }
                     if (record.DeletedFromSourceUtc == null)
                     {
                         Record(relative, HistoryKind.DeletedAtSource, record.BackupHash, record.Length);

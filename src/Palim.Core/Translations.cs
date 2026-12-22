@@ -9,6 +9,10 @@ public static class Translations
         ["保留中"] = "Pending",
         ["{0} 件のファイルのコピーを保留しています。"] = "{0} files pending copy.",
         ["退避した履歴ファイルが見つかりません。"] = "The preserved history file is unavailable.",
+        ["Node.js の依存関係 (node_modules)"] = "Node.js dependencies (node_modules)",
+        ["ビルド出力 (bin, obj, build, dist)"] = "Build outputs (bin, obj, build, dist)",
+        ["一時ファイルとロックファイル (~$*, *.tmp)"] = "Temporary and lock files (~$*, *.tmp)",
+
         // Home
         ["バックアップするフォルダーを追加しましょう"] = "Add a folder to back up",
         ["＋ フォルダーを追加"] = "+ Add folder",
