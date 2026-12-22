@@ -22,6 +22,8 @@ public sealed record CopyProgress(int Done, int Total, string? CurrentFile);
 
 public sealed class FileRecord
 {
+    public FileStamp? SourceStamp { get; set; }
+    public FileStamp? DestinationStamp { get; set; }
     public string? BackupHash { get; set; }
     public long Length { get; set; }
     public DateTimeOffset? LastCopiedUtc { get; set; }

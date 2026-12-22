@@ -10,7 +10,7 @@ public sealed record FileInventory(IReadOnlyDictionary<string, SnapshotFile> Fil
     public static FileInventory Read(string root, CancellationToken cancellationToken = default, FileFilter? filter = null) =>
         Read(root, cancellationToken, filter, new PendingSet([]));
 
-    internal static FileInventory Read(string root, CancellationToken cancellationToken, FileFilter? filter, PendingSet held)
+    internal static FileInventory Read(string root, CancellationToken cancellationToken, FileFilter? filter, PendingSet held, ScanHashes? hashes = null)
     {
         filter ??= new FileFilter();
         root = PathSafety.Normalize(root);
@@ -36,7 +36,7 @@ public sealed record FileInventory(IReadOnlyDictionary<string, SnapshotFile> Fil
                 if (excluded) continue;
                 using var input = OpenStable(path);
                 if (scan.TooLarge(relative, input.Length)) continue;
-                files.Add(relative, new SnapshotFile(relative, Hash(input), input.Length));
+                files.Add(relative, new SnapshotFile(relative, hashes?.Source(relative, input) ?? Hash(input), input.Length));
             }
             catch (Exception error) when (!excluded && held.Record(relative, error)) { }
         }
@@ -60,11 +60,17 @@ public sealed record FileInventory(IReadOnlyDictionary<string, SnapshotFile> Fil
         return hash;
     }
 
-    public static string? HashIfExists(string path)
+    public static string? HashIfExists(string path) => HashIfExists(path, null);
+
+    internal static string? HashIfExists(string path, FileRecord? record)
     {
         PathSafety.EnsureNoLinks(path);
         if (Directory.Exists(path)) throw new SafetyException(L.F($"ファイルの場所にフォルダーがあります: {path}"));
-        try { using var input = OpenStable(path); return Hash(input); }
+        try
+        {
+            using var input = OpenStable(path);
+            return record == null ? Hash(input) : ScanHashes.Destination(record, input);
+        }
         catch (FileNotFoundException) { return null; }
         catch (DirectoryNotFoundException) { return null; }
     }
