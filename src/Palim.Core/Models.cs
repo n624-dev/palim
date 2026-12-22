@@ -12,6 +12,8 @@ public sealed record BackupProfile
     public required string BackupDirectory { get; init; }
     public required string StateDirectory { get; init; }
     public required string RecoveryDirectory { get; init; }
+    /// <summary>Optional parent for this profile's snapshot store. Null uses local state storage.</summary>
+    public string? SnapshotLocation { get; init; }
     public int QuietSeconds { get; init; } = 3;
     public int ScanIntervalSeconds { get; init; } = 300;
     public FileFilter Filter { get; init; } = new();

@@ -322,18 +322,21 @@ public sealed partial class BackupEngine : IDisposable
     public Task<RestorePlan> PrepareRestoreAsync(IEnumerable<string> relativePaths, string? inputDirectory = null, CancellationToken token = default)
         => PrepareAsync(relativePaths, inputDirectory, null, token);
 
-    private async Task<RestorePlan> PrepareAsync(IEnumerable<string> relativePaths, string? inputDirectory, string? expectedHash, CancellationToken token)
+    private async Task<RestorePlan> PrepareAsync(IEnumerable<string>? relativePaths, string? inputDirectory,
+        string? expectedHash, CancellationToken token, string? snapshotId = null)
     {
         await gate.WaitAsync(token);
         try
         {
             RequireRestoreMode();
             ValidateRoots(true);
-            var input = PathSafety.Normalize(inputDirectory ?? profile.BackupDirectory);
+            var store = snapshotId == null ? null : OpenSnapshots();
+            var files = store?.Read(snapshotId!).Files.ToDictionary(f => f.RelativePath, StringComparer.OrdinalIgnoreCase);
+            var input = store?.Blobs ?? PathSafety.Normalize(inputDirectory ?? profile.BackupDirectory);
             PathSafety.EnsureNoLinks(input);
             if (PathSafety.Within(input, profile.SourceDirectory) || PathSafety.Within(profile.SourceDirectory, input))
                 throw new SafetyException(L.T("復元元に作業用フォルダーは指定できません。"));
-            var paths = relativePaths.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var paths = (relativePaths ?? files!.Keys).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             if (paths.Length == 0) throw new SafetyException(L.T("復元対象を選択してください。"));
             var id = Guid.NewGuid().ToString("N");
             var stage = NewRecoveryFolder("restore-stage-" + id);
@@ -344,7 +347,9 @@ public sealed partial class BackupEngine : IDisposable
                 var original = PathSafety.Resolve(profile.SourceDirectory, relative);
                 PathSafety.EnsureSingleLinkForWrite(original);
                 var originalHash = FileInventory.HashIfExists(original);
-                var snapshot = FileInventory.Capture(input, relative, stage, expectedHash);
+                var blob = files == null ? null : files.GetValueOrDefault(relative)?.Hash
+                    ?? throw SnapshotStore.Invalid();
+                var snapshot = FileInventory.TryCapture(input, relative, stage, blob ?? expectedHash, null, blob)!;
                 items.Add(new RestoreItem(relative, snapshot.Hash, originalHash));
             }
             var plan = new RestorePlan(id, input, stage, items);

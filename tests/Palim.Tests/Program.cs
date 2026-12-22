@@ -1559,6 +1559,124 @@ var tests = new (string Name, Func<Task> Run)[]
             else Equal(BackupMode.NeedsReview, session.Engine.Status.Mode);
             Equal(mass ? "old" : "external", File.ReadAllText(target));
         }
+    }),
+    ("Snapshots filter and deduplicate files, and collect only unshared blobs", async () =>
+    {
+        using var f = new Fixture(root);
+        f.Configure(new FileFilter { Mode = FilterMode.Only, Extensions = [".txt"] });
+        f.Write("a.txt", "same");
+        f.Write("b.txt", "same");
+        f.Write("c.tmp", "skip");
+        using (File.Open(f.Source("b.txt"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            await Throws(() => f.Engine.CreateSnapshotAsync());
+        Equal(0, (await f.Engine.ListSnapshotsAsync()).Count);
+        var first = await f.Engine.CreateSnapshotAsync();
+        Equal(2, first.Files.Count);
+        var blobs = Path.Combine(f.Engine.SnapshotDirectory, "blobs");
+        Equal(first.Files[0].Hash, Path.GetFileName(Directory.GetFiles(blobs).Single()));
+        f.Write("a.txt", "different");
+        var second = await f.Engine.CreateSnapshotAsync();
+        f.Reopen();
+        Equal(2, (await f.Engine.ListSnapshotsAsync()).Count);
+        Equal(2, Directory.GetFiles(blobs).Length);
+        await f.Engine.DeleteSnapshotAsync(second.Id);
+        Equal(first.Files[0].Hash, Path.GetFileName(Directory.GetFiles(blobs).Single()));
+        await f.Engine.DeleteSnapshotAsync(first.Id);
+        Equal(0, Directory.GetFiles(blobs).Length);
+    }),
+    ("Snapshot preview verifies selected data and restore preserves originals and unrelated files", async () =>
+    {
+        using var f = new Fixture(root);
+        var nested = Path.Combine("d", "b");
+        f.Write("a", "first");
+        f.Write(nested, "second");
+        await f.Engine.InitializeAsync();
+        var snapshot = await f.Engine.CreateSnapshotAsync();
+        f.Write("a", "current");
+        f.Write("extra", "keep");
+        File.Delete(f.Source(nested));
+        await f.Engine.BeginRestoreAsync();
+        await Throws(() => f.Engine.PrepareSnapshotRestoreAsync(snapshot.Id, ["extra"]));
+        var plan = await f.Engine.PrepareSnapshotRestoreAsync(snapshot.Id, ["a"]);
+        Equal(1, plan.Items.Count);
+        Equal("current", f.ReadSource("a"));
+        var receipt = await f.Engine.ApplyRestoreAsync(plan);
+        Equal("current", File.ReadAllText(Path.Combine(receipt.OriginalDirectory, "a")));
+        Equal("first", f.ReadSource("a"));
+        False(File.Exists(f.Source(nested)));
+        await f.Engine.ApplyRestoreAsync(await f.Engine.PrepareSnapshotRestoreAsync(snapshot.Id));
+        Equal("second", f.ReadSource(nested));
+        Equal("keep", f.ReadSource("extra"));
+        var blob = Path.Combine(f.Engine.SnapshotDirectory, "blobs", snapshot.Files[0].Hash);
+        File.WriteAllText(blob, "damaged");
+        await Throws(() => f.Engine.PrepareSnapshotRestoreAsync(snapshot.Id));
+        await Throws(() => f.Engine.CreateSnapshotAsync());
+    }),
+    ("Snapshot deletion refuses an incomplete reference scan", async () =>
+    {
+        using var f = new Fixture(root);
+        f.Write("a", "keep");
+        var first = await f.Engine.CreateSnapshotAsync();
+        var second = await f.Engine.CreateSnapshotAsync();
+        var manifests = Path.Combine(f.Engine.SnapshotDirectory, "manifests");
+        File.AppendAllText(Path.Combine(manifests, second.Id + ".json"), " ");
+        await Throws(() => f.Engine.DeleteSnapshotAsync(first.Id));
+        Equal(2, Directory.GetFiles(manifests).Length);
+        Equal(1, Directory.GetFiles(Path.Combine(f.Engine.SnapshotDirectory, "blobs")).Length);
+    }),
+    ("Snapshot locations persist per folder and reject overlapping roots and links", async () =>
+    {
+        var area = Path.Combine(root, "snap");
+        var catalog = new FolderCatalog(Path.Combine(area, "app"));
+        var source = Directory.CreateDirectory(Path.Combine(area, "s")).FullName;
+        var profile = catalog.Propose(source, Path.Combine(area, "b"), new FileFilter());
+        catalog.Add(profile);
+        var location = Path.Combine(area, "store");
+        await using var session = new FolderSession(catalog, profile);
+        True(PathSafety.Within(session.Engine.SnapshotDirectory, catalog.AppDirectory));
+        foreach (var path in new[] { source, profile.BackupDirectory, profile.RecoveryDirectory, profile.StateDirectory, area })
+            await Throws(() => session.ChangeSnapshotLocationAsync(path));
+        await session.ChangeSnapshotLocationAsync(location);
+        Equal(location, new FolderCatalog(catalog.AppDirectory).Folders.Single().SnapshotLocation);
+        ThrowsSync(() => catalog.Propose(Path.Combine(location, "s"), Path.Combine(area, "other"), new FileFilter()));
+        var saved = await session.Engine.CreateSnapshotAsync();
+        await session.ChangeSnapshotLocationAsync(null);
+        Equal(0, (await session.Engine.ListSnapshotsAsync()).Count);
+        await session.ChangeSnapshotLocationAsync(location);
+        Equal(saved.Id, (await session.Engine.ListSnapshotsAsync()).Single().Id);
+        if (!OperatingSystem.IsWindows())
+        {
+            var link = Directory.CreateSymbolicLink(Path.Combine(area, "link"), location);
+            await Throws(() => session.ChangeSnapshotLocationAsync(link.FullName));
+        }
+    }),
+    ("Retention leaves snapshots intact and collection rejects linked blobs", async () =>
+    {
+        var area = Path.Combine(root, "gc");
+        var catalog = new FolderCatalog(Path.Combine(area, "app"));
+        var source = Directory.CreateDirectory(Path.Combine(area, "s")).FullName;
+        var profile = catalog.Propose(source, Path.Combine(area, "b"), new FileFilter());
+        catalog.Add(profile);
+        File.WriteAllText(Path.Combine(source, "a"), "keep");
+        FolderSnapshot saved;
+        await using (var session = new FolderSession(catalog, profile))
+        {
+            saved = await session.Engine.CreateSnapshotAsync();
+            catalog.SetRetention(new RetentionSettings(null, 0));
+        }
+        await using var reopened = new FolderSession(catalog, profile);
+        Equal(saved.Id, (await reopened.Engine.ListSnapshotsAsync()).Single().Id);
+        var blob = Path.Combine(reopened.Engine.SnapshotDirectory, "blobs", saved.Files.Single().Hash);
+        Equal("keep", File.ReadAllText(blob));
+        if (!OperatingSystem.IsWindows())
+        {
+            var external = Path.Combine(area, "outside");
+            File.Move(blob, external);
+            File.CreateSymbolicLink(blob, external);
+            await Throws(() => reopened.Engine.DeleteSnapshotAsync(saved.Id));
+            Equal("keep", File.ReadAllText(external));
+            Equal(saved.Id, (await reopened.Engine.ListSnapshotsAsync()).Single().Id);
+        }
     })
 };
 
