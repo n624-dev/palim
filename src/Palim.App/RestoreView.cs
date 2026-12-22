@@ -94,19 +94,19 @@ internal static class RestoreView
         var running = session.IsRunning;
         var entered = session.Status?.Mode != BackupMode.Restoring;
         await session.BeginRestoreAsync();
-        var applied = false;
+        var applying = false;
         try
         {
             var plan = await Task.Run(prepare);
             if (!await window.AskAsync(L.F($"{plan.Items.Count}件を戻します。大丈夫ですか？"), Review(plan), L.T("退避して戻す"))) return;
+            applying = true;
             var receipt = await Task.Run(() => session.Engine.ApplyRestoreAsync(plan));
-            applied = true;
             window.Model.Write(L.F($"{session.Name}: 復元前のファイル: {receipt.OriginalDirectory}"));
         }
         finally
         {
-            // Cancelling leaves the folder as it was.
-            if (!applied && entered)
+            // Cancelling leaves the folder as it was. A failed write stays in restore mode.
+            if (!applying && entered)
             {
                 await Task.Run(() => session.Engine.CompleteRestoreAsync());
                 if (running) await session.StartAsync();

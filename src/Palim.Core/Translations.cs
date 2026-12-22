@@ -114,6 +114,11 @@ public static class Translations
         ["読み取り"] = "Read",
         ["読み取りと書き込み"] = "Read and write",
         ["読み取り・書き込み・実行"] = "Read, write and execute",
+        ["{0} 件（{1}）と、開けないフォルダーの古い退避データが削除されます。元に戻せません。"] = "{0} items ({1}), plus old preserved data of folders that cannot be opened, will be deleted. This cannot be undone.",
+        ["さらに表示"] = "Show more",
+        ["退避した内容が壊れているため、比較できません。"] = "The preserved copy is damaged and cannot be compared.",
+        ["ないファイルだけ戻しますか？"] = "Restore only the missing files?",
+        ["{0} 件を作業元へ戻します。引き継ぎはしません。"] = "{0} files will be restored to the source. The backup is not taken over.",
         // Home
         ["バックアップするフォルダーを追加しましょう"] = "Add a folder to back up",
         ["＋ フォルダーを追加"] = "+ Add folder",

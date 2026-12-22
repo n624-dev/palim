@@ -17,6 +17,8 @@ internal static class DiffView
         var current = PathSafety.Resolve(session.Profile.SourceDirectory, entry.RelativePath);
         if (!File.Exists(current)) throw new SafetyException(L.T("このファイルは今はありません。"));
         var diff = await FileDiff.CompareAsync(past, current);
+        if (!string.Equals(diff.Past.Hash, entry.PreservedHash, StringComparison.OrdinalIgnoreCase))
+            throw new SafetyException(L.T("退避した内容が壊れているため、比較できません。"));
 
         FrameworkElement body;
         if (diff.Past.Kind != DiffFileKind.Text || diff.Current.Kind != DiffFileKind.Text)

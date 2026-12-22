@@ -32,11 +32,17 @@ internal static class SettingsView
         var mcp = new ComboBox { Header = L.T("AI（MCP）に許可する操作"), MinWidth = 200 };
         foreach (var label in new[] { L.T("読み取り"), L.T("読み取りと書き込み"), L.T("読み取り・書き込み・実行") }) mcp.Items.Add(label);
         mcp.SelectedIndex = (int)window.Model.Catalog.McpPermission;
-        mcp.SelectionChanged += (_, _) => window.Run(() =>
+        mcp.SelectionChanged += (_, _) =>
         {
-            window.Model.Catalog.McpPermission = (McpPermission)mcp.SelectedIndex;
-            return Task.CompletedTask;
-        });
+            if (mcp.SelectedIndex == (int)window.Model.Catalog.McpPermission) return;
+            window.Run(() =>
+            {
+                // A failed save must not leave the box showing a restriction that is not in force.
+                try { window.Model.Catalog.McpPermission = (McpPermission)mcp.SelectedIndex; }
+                finally { mcp.SelectedIndex = (int)window.Model.Catalog.McpPermission; }
+                return Task.CompletedTask;
+            });
+        };
 
         window.Show(Ui.Scroll(Ui.Stack(14, Ui.Text(L.T("設定"), "Title"), Ui.Card(layout), Ui.Card(autostart),
             Ui.Card(sensitivity), Ui.Card(Retention(window)), Ui.Card(mcp),
@@ -77,8 +83,12 @@ internal static class SettingsView
                     count += preview.DeleteCount;
                     bytes += preview.DeleteBytes;
                 }
-                if (count > 0 && !await window.AskAsync(L.T("古い退避データを削除しますか？"),
-                        L.F($"{count} 件（{FolderView.Size(bytes)}）が削除されます。元に戻せません。"), L.T("削除する")))
+                // A folder that cannot be opened now cannot be counted, so ask in that case too.
+                var unknown = window.Model.Sessions.Any(s => s.Status == null)
+                    && (settings.Days != null || settings.MaxBytes != null);
+                if ((count > 0 || unknown) && !await window.AskAsync(L.T("古い退避データを削除しますか？"),
+                        unknown ? L.F($"{count} 件（{FolderView.Size(bytes)}）と、開けないフォルダーの古い退避データが削除されます。元に戻せません。")
+                            : L.F($"{count} 件（{FolderView.Size(bytes)}）が削除されます。元に戻せません。"), L.T("削除する")))
                 {
                     Load();
                     return;

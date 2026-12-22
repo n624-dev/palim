@@ -209,6 +209,10 @@ internal static class FolderView
         if (preview.Conflicts.Count > 0)
         {
             await window.ShowListAsync(L.T("内容が違うため引き継げません"), preview.Conflicts);
+            // The missing files can still be brought back; ownership stays where it is.
+            if (preview.ToRestore.Count > 0 && await window.AskAsync(L.T("ないファイルだけ戻しますか？"),
+                    L.F($"{preview.ToRestore.Count} 件を作業元へ戻します。引き継ぎはしません。"), L.T("戻す")))
+                await catalog.ApplyTakeoverAsync(preview, true);
             return;
         }
         if (!await window.AskAsync(L.T("このバックアップを引き継ぎますか？"),
