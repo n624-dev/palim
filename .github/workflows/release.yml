@@ -26,6 +26,9 @@ jobs:
       - uses: actions/setup-dotnet@v6.0.0
         with:
           dotnet-version: '10.0.x'
+      - name: Require release notes for this version
+        run: |
+          if (-not (Test-Path -LiteralPath "docs/releases/$env:VERSION.md")) { throw "Write docs/releases/$env:VERSION.md first." }
       - name: Preservation regression tests
         run: dotnet run --project tests/Palim.Tests/Palim.Tests.csproj -c Release
       - name: Build installers
@@ -40,5 +43,5 @@ jobs:
           gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
           if ($LASTEXITCODE -eq 0) { throw 'This version already exists; published assets are not replaced.' }
           $assets = @(Get-ChildItem artifacts/release -File | Select-Object -ExpandProperty FullName)
-          gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "Palim $env:VERSION" --notes "通常の PC は x64-Setup.exe、Arm 版 Windows は arm64-Setup.exe を実行してください。未署名のため Windows の警告が出る場合があります。arm64 は実機で未確認です。ビルド元: $env:GITHUB_SHA`n`nRun x64-Setup.exe on most PCs, arm64-Setup.exe on Arm PCs. The installer is not signed; arm64 is untested on real hardware."
+          gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "Palim $env:VERSION" --notes-file "docs/releases/$env:VERSION.md"
           if ($LASTEXITCODE -ne 0) { throw 'Creating the release failed.' }

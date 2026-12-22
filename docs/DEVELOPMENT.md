@@ -21,7 +21,7 @@ dotnet publish src/Palim.Cli/Palim.Cli.csproj -c Release -r win-x64 -o artifacts
 | `src/Palim.App` | WinUI 3 の画面、タスクトレイ、自動開始 |
 | `packaging`、`scripts` | Inno Setup のインストーラーと、その試験 |
 
-インストーラーは GitHub Actions の `Release installers` を、版を指定して手動で実行すると作成・公開します。`scripts/test-installer.ps1` は現在のユーザーのレジストリを変更するため、CI でだけ実行できます。
+インストーラーは GitHub Actions の `Release installers` を、版を指定して手動で実行すると作成・公開します。`scripts/test-installer.ps1` は現在のユーザーのレジストリを変更するため、CI でだけ実行できます。 リリースの本文は `docs/releases/<版>.md` をそのまま使います。先に書かないと実行は失敗します。
 
 画面の文字は、コード内の日本語をキーにしています。`L.T("…")` と `L.F($"…")` で表示し、英語は `src/Palim.Core/Translations.cs` にあります。訳の抜けはテストで検出します。`PALIM_LANG=en` で英語の表示を確認できます。
 
