@@ -4,6 +4,10 @@ public static class Translations
 {
     public static readonly IReadOnlyDictionary<string, string> English = new Dictionary<string, string>(StringComparer.Ordinal)
     {
+        ["同じ作業元を復元中のため、コピーを保留しています。"] = "Copying is on hold while another backup restores this source.",
+        ["履歴を記録できませんでした: {0} ({1})"] = "Could not record history for {0} ({1})",
+        ["復元を適用しましたが、復元モードを終了できませんでした: {0}"] = "The restore was applied, but restore mode could not be closed: {0}",
+        ["処理中です。しばらくしてから再試行してください。"] = "Busy. Please try again shortly.",
         ["バックアップの状態とフォルダー ID を表示します。"] = "Show backup status and folder IDs.",
         ["履歴と退避した版の一覧を表示します。"] = "List history and preserved versions.",
         ["退避したテキストを読み取ります（最大 256 KiB）。"] = "Read preserved text (up to 256 KiB).",

@@ -70,13 +70,18 @@ public sealed record FileChange(string RelativePath, string Action, string? Sour
 public sealed record ScanResult(IReadOnlyList<FileChange> Changes, int Copied, int RetainedDeleted, DateTimeOffset CompletedUtc);
 public sealed record SnapshotFile(string RelativePath, string Hash, long Length);
 public sealed record RestoreItem(string RelativePath, string StagedHash, string? OriginalHash);
-public sealed record RestorePlan(string Id, string InputDirectory, string StageDirectory, IReadOnlyList<RestoreItem> Items);
+public sealed record RestorePlan(string Id, string InputDirectory, string StageDirectory, IReadOnlyList<RestoreItem> Items)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool Local { get; init; }
+}
 public sealed class RestoreReceipt
 {
     public required RestorePlan Plan { get; init; }
     public required string OriginalDirectory { get; init; }
     public List<string> Applied { get; init; } = [];
     public string? Error { get; set; }
+    public string? Warning { get; set; }
     public bool Completed { get; set; }
 }
 

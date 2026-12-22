@@ -51,7 +51,7 @@ public sealed partial class BackupEngine
             MassChangeSensitivity.High => (20, 15),
             _ => (50, 30)
         };
-        var tracked = state.Files.Count;
+        var tracked = state.Files.Values.Count(record => record.DeletedFromSourceUtc == null);
         var affected = new List<AffectedFile>();
         if (minimum > 0 && tracked >= minimum)
         {

@@ -78,7 +78,9 @@ var tests = new (string Name, Func<Task> Run)[]
         Directory.CreateDirectory(source);
         var path = Path.Combine(source, "a.txt");
         File.WriteAllText(path, "keep");
-        catalog.Add(catalog.Propose(source, Path.Combine(area, "other"), new FileFilter()));
+        var other = new FolderCatalog(Path.Combine(area, "old")).Propose(source, Path.Combine(area, "other"), new());
+        JsonFiles.Write(Path.Combine(catalog.AppDirectory, "folders.json"), new CatalogData { Folders = [profile, other] });
+        catalog = new FolderCatalog(catalog.AppDirectory);
         await using var session = new FolderSession(catalog, profile);
         await Throws(() => session.Engine.PreviewRetentionAsync(catalog.Retention));
         Equal("keep", File.ReadAllText(path));
@@ -133,7 +135,7 @@ var tests = new (string Name, Func<Task> Run)[]
         await fixture.Engine.SyncAsync();
         var recovery = fixture.Profile.RecoveryDirectory;
         False(Directory.EnumerateDirectories(recovery, "copy-stage-*").Any());
-        var old = Directory.CreateDirectory(Path.Combine(recovery, "copy-stage-old", "docs"));
+        var old = Directory.CreateDirectory(Path.Combine(recovery, "copy-stage-20200101-000000-" + Guid.NewGuid().ToString("N"), "docs"));
         File.WriteAllText(Path.Combine(old.FullName, "a.txt"), "temporary");
         var nested = Directory.CreateDirectory(Path.Combine(recovery, "restore-stage-old", "copy-stage-old"));
         var other = Directory.CreateDirectory(Path.Combine(recovery, "copy-stage"));
@@ -1049,7 +1051,7 @@ var tests = new (string Name, Func<Task> Run)[]
         await session.Engine.ResumeAsync();
         Equal(402, (await session.Engine.SyncAsync()).RetainedDeleted);
     }),
-    ("Fast sync reuses matching stamps but preview and full sync read actual content", async () =>
+    ("Fast sync checks content when size and last write time match", async () =>
     {
         using var fixture = new Fixture(root);
         const string name = "sample.txt";
@@ -1060,14 +1062,15 @@ var tests = new (string Name, Func<Task> Run)[]
         var path = Path.Combine(fixture.Profile.StateDirectory, "state.json");
         var record = JsonFiles.Read<BackupState>(path).Files[name];
         var time = File.GetLastWriteTimeUtc(fixture.Source(name));
-        Equal(new FileStamp(5, time), record.SourceStamp);
-        Equal(new FileStamp(5, File.GetLastWriteTimeUtc(fixture.Backup(name))), record.DestinationStamp);
+        Equal(time, record.SourceStamp!.LastWriteUtc);
+        Equal(File.GetLastWriteTimeUtc(fixture.Backup(name)), record.DestinationStamp!.LastWriteUtc);
+        if (OperatingSystem.IsWindows())
+            True(record.SourceStamp.ChangeTime > 0 && record.SourceStamp.FileId != null);
         fixture.Write(name, "other");
         File.SetLastWriteTimeUtc(fixture.Source(name), time);
-        Equal(0, (await fixture.Engine.SyncAsync()).Copied);
         var preview = (await fixture.Engine.PreviewAsync()).Single();
         True(preview.SourceHash != preview.BackupHash);
-        Equal(1, (await fixture.Engine.FullSyncAsync()).Copied);
+        Equal(1, (await fixture.Engine.SyncAsync()).Copied);
         Equal("other", fixture.ReadBackup(name));
         fixture.Write(name, "third");
         File.SetLastWriteTimeUtc(fixture.Source(name), time.AddMinutes(1));
@@ -1087,7 +1090,8 @@ var tests = new (string Name, Func<Task> Run)[]
         var time = File.GetLastWriteTimeUtc(fixture.Backup(name));
         fixture.WriteBackup(name, "other");
         File.SetLastWriteTimeUtc(fixture.Backup(name), time);
-        Equal(0, (await fixture.Engine.SyncAsync()).Copied);
+        await Throws(() => fixture.Engine.SyncAsync());
+        Equal(BackupMode.NeedsReview, fixture.Engine.Status.Mode);
         fixture.Write(name, "changed");
         await Throws(() => fixture.Engine.SyncAsync());
         Equal("other", fixture.ReadBackup(name));
@@ -1677,6 +1681,222 @@ var tests = new (string Name, Func<Task> Run)[]
             Equal("keep", File.ReadAllText(external));
             Equal(saved.Id, (await reopened.Engine.ListSnapshotsAsync()).Single().Id);
         }
+    }),
+    ("Stage cleanup protects legacy active and removed roots and rejects new overlaps", async () =>
+    {
+        var area = Path.Combine(root, "st");
+        var catalog = new FolderCatalog(Path.Combine(area, "a"));
+        var p = catalog.Propose(Path.Combine(area, "s"), Path.Combine(area, "b"), new());
+        catalog.Add(p);
+        string Stage() => Path.Combine(p.RecoveryDirectory, "copy-stage-20200101-000000-" + Guid.NewGuid().ToString("N"));
+        var active = Path.Combine(Stage(), "x");
+        var removed = Stage();
+        var malformed = Path.Combine(p.RecoveryDirectory, "copy-stage-old");
+        foreach (var path in new[] { active, removed, malformed })
+            File.WriteAllText(Path.Combine(Directory.CreateDirectory(path).FullName, "f"), "keep");
+        ThrowsSync(() => catalog.Propose(active, Path.Combine(area, "c"), new()));
+        ThrowsSync(() => catalog.ProposeDestination(p.Id, removed));
+        var old = new FolderCatalog(Path.Combine(area, "o"));
+        var a = old.Propose(active, Path.Combine(area, "c"), new());
+        var b = old.Propose(Path.Combine(area, "d"), removed, new());
+        JsonFiles.Write(Path.Combine(catalog.AppDirectory, "folders.json"), new CatalogData { Folders = [p, a], Removed = [b] });
+        await using var session = new FolderSession(new FolderCatalog(catalog.AppDirectory), p);
+        True(session.LoadError == null);
+        foreach (var path in new[] { active, removed, malformed }) Equal("keep", File.ReadAllText(Path.Combine(path, "f")));
+    }),
+    ("Sibling restore holds live and standalone copies without changing resume intent", async () =>
+    {
+        var area = Path.Combine(root, "sh");
+        var catalog = new FolderCatalog(Path.Combine(area, "a")) { McpPermission = McpPermission.Write };
+        var source = Directory.CreateDirectory(Path.Combine(area, "s")).FullName;
+        var first = catalog.Propose(source, Path.Combine(area, "b"), new());
+        catalog.Add(first);
+        var second = catalog.ProposeDestination(first.Id, Path.Combine(area, "c")) with { QuietSeconds = 1 };
+        catalog.Add(second);
+        var path = Path.Combine(source, "x");
+        File.WriteAllText(path, "before");
+        await using (var a = new FolderSession(catalog, first))
+        await using (var b = new FolderSession(catalog, second))
+        {
+            await a.Engine.InitializeAsync();
+            await b.Engine.InitializeAsync();
+            await b.StartAsync();
+            await a.BeginRestoreAsync();
+            File.WriteAllText(path, "after");
+            await Throws(() => new BackupCommand("backup", second.Id, Mcp: true).RunAsync(catalog, [a, b]));
+            Equal("before", File.ReadAllText(Path.Combine(second.BackupDirectory, "x")));
+            True(b.IsRunning);
+        }
+        await Throws(() => new BackupCommand("backup", second.Id).RunAsync(new FolderCatalog(catalog.AppDirectory)));
+        await using var reopened = new FolderSession(catalog, first);
+        await using var sibling = new FolderSession(catalog, second);
+        True(sibling.ShouldResume());
+        await sibling.StartAsync();
+        for (var i = 0; i < 100 && sibling.Problem == null; i++) await Task.Delay(50);
+        True(sibling.Problem != null && sibling.IsRunning);
+        await reopened.Engine.CompleteRestoreAsync();
+        for (var i = 0; i < 150 && sibling.Status!.LastScanUtc == null; i++) await Task.Delay(50);
+        True(sibling.Status!.LastScanUtc != null);
+        Equal("after", File.ReadAllText(Path.Combine(second.BackupDirectory, "x")));
+    }),
+    ("Reconcile preserves an untracked conflict pending since initialization", async () =>
+    {
+        using var f = new Fixture(root);
+        f.Write("x", "new");
+        f.WriteBackup("x", "old");
+        using (File.Open(f.Backup("x"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            await f.Engine.InitializeAsync();
+        Equal(1, f.Engine.PendingCount);
+        await f.Engine.ResumeAsync();
+        await Throws(() => f.Engine.SyncAsync());
+        Equal(BackupMode.NeedsReview, f.Engine.Status.Mode);
+        var saved = await f.Engine.PreserveDestinationAndReconcileAsync();
+        Equal("old", File.ReadAllText(Path.Combine(saved, "x")));
+        await f.Engine.ResumeAsync();
+        Equal(1, (await f.Engine.SyncAsync()).Copied);
+        Equal("new", f.ReadBackup("x"));
+    }),
+    ("Previously deleted files do not dilute mass changes", async () =>
+    {
+        using var f = new Fixture(root);
+        for (var i = 0; i < 20; i++) f.Write(i.ToString(), "first");
+        await f.Engine.InitializeAsync();
+        var path = Path.Combine(f.Profile.StateDirectory, "state.json");
+        var state = JsonFiles.Read<BackupState>(path);
+        for (var i = 0; i < 150; i++) state.Files.Add($"old{i}", new FileRecord { DeletedFromSourceUtc = DateTimeOffset.UtcNow });
+        JsonFiles.Write(path, state);
+        f.Engine.Dispose();
+        var catalog = new FolderCatalog(Path.Combine(f.Root, "a")) { MassChangeSensitivity = MassChangeSensitivity.High };
+        catalog.Add(f.Profile);
+        await using var session = new FolderSession(catalog, f.Profile);
+        await session.Engine.ResumeAsync();
+        for (var i = 0; i < 20; i++) f.Write(i.ToString(), "next");
+        await Throws(() => session.Engine.SyncAsync());
+        Equal(20, session.MassChange!.Tracked);
+    }),
+    ("Replacing a file while keeping its size and timestamp invalidates the cached hash", async () =>
+    {
+        using var f = new Fixture(root);
+        f.Write("x", "old");
+        await f.Engine.InitializeAsync();
+        await f.Engine.ResumeAsync();
+        await f.Engine.SyncAsync();
+        f.Write("y", "new");
+        File.SetLastWriteTimeUtc(f.Source("y"), File.GetLastWriteTimeUtc(f.Source("x")));
+        File.Move(f.Source("y"), f.Source("x"), true);
+        Equal(1, (await f.Engine.SyncAsync()).Copied);
+        Equal("new", f.ReadBackup("x"));
+    }),
+    ("Journal failure reports a warning without losing the committed destination hash", async () =>
+    {
+        using var f = new Fixture(root);
+        f.Write("x", "old");
+        await f.Engine.InitializeAsync();
+        await f.Engine.ResumeAsync();
+        f.Write("x", "new");
+        var messages = new List<string>();
+        f.Engine.Message += messages.Add;
+        using (File.Open(Path.Combine(f.Profile.StateDirectory, "history.jsonl"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            Equal(1, (await f.Engine.SyncAsync()).Copied);
+        True(messages.Count >= 2);
+        f.Reopen();
+        await f.Engine.ResumeAsync();
+        Equal(0, (await f.Engine.SyncAsync()).Copied);
+    }),
+    ("Local snapshot and history restore offline and Restored points to the previous source", async () =>
+    {
+        using var f = new Fixture(root);
+        f.Write("x", "initial");
+        await f.Engine.InitializeAsync();
+        var entry = (await f.Engine.ReadHistoryAsync()).Single();
+        f.Write("x", "snap");
+        var snapshot = await f.Engine.CreateSnapshotAsync();
+        Directory.Move(f.Profile.BackupDirectory, Path.Combine(f.Root, "off"));
+        f.Reopen();
+        await f.Engine.BeginRestoreAsync();
+        await Throws(() => f.Engine.PrepareRestoreAsync(["x"]));
+        await f.Engine.ApplyRestoreAsync(await f.Engine.PrepareHistoryRestoreAsync(entry));
+        Equal("initial", f.ReadSource("x"));
+        var restored = (await f.Engine.ReadHistoryAsync()).First();
+        Equal(HistoryKind.Restored, restored.Kind);
+        True(restored.PreservesPreviousVersion && !entry.PreservesPreviousVersion);
+        Equal(entry.Hash, restored.Hash);
+        Equal(snapshot.Files.Single().Hash, restored.PreservedHash);
+        Equal("snap", File.ReadAllText(f.Engine.GetPreservedPath(restored)!));
+        await f.Engine.ApplyRestoreAsync(await f.Engine.PrepareSnapshotRestoreAsync(snapshot.Id));
+        Equal("snap", f.ReadSource("x"));
+        False(Directory.Exists(f.Profile.BackupDirectory));
+    }),
+    ("Command returns the applied receipt with a warning when completion fails", async () =>
+    {
+        var area = Path.Combine(root, "rc");
+        var catalog = new FolderCatalog(Path.Combine(area, "a"));
+        var p = catalog.Propose(Directory.CreateDirectory(Path.Combine(area, "s")).FullName, Path.Combine(area, "b"), new());
+        catalog.Add(p);
+        var path = Path.Combine(p.SourceDirectory, "x");
+        File.WriteAllText(path, "one");
+        await using var session = new FolderSession(catalog, p);
+        await session.Engine.InitializeAsync();
+        var entry = (await session.Engine.ReadHistoryAsync()).Single();
+        File.WriteAllText(path, "two");
+        File.WriteAllText(Path.Combine(p.BackupDirectory, "x"), "external");
+        var result = await new BackupCommand("restore", p.Id, entry.PreservedPath, true).RunAsync(catalog, [session]);
+        True(result.GetProperty("Completed").GetBoolean());
+        True(result.GetProperty("Warning").GetString()!.Length > 0);
+        Equal("one", File.ReadAllText(path));
+        Equal("external", File.ReadAllText(Path.Combine(p.BackupDirectory, "x")));
+        Equal(BackupMode.Restoring, session.Engine.Status.Mode);
+    }),
+    ("Command apply failure after writing leaves copying stopped in restore mode", async () =>
+    {
+        var area = Path.Combine(root, "rf");
+        var catalog = new FolderCatalog(Path.Combine(area, "a"));
+        var p = catalog.Propose(Directory.CreateDirectory(Path.Combine(area, "s")).FullName, Path.Combine(area, "b"), new());
+        catalog.Add(p);
+        var path = Path.Combine(p.SourceDirectory, "x");
+        File.WriteAllText(path, "one");
+        await using var session = new FolderSession(catalog, p);
+        await session.Engine.InitializeAsync();
+        var entry = (await session.Engine.ReadHistoryAsync()).Single();
+        File.WriteAllText(path, "two");
+        await session.StartAsync();
+        FileStream? journal = null;
+        session.Engine.Message += _ =>
+        {
+            if (session.Engine.Status.Mode == BackupMode.Restoring)
+                journal ??= File.Open(Path.Combine(p.StateDirectory, "history.jsonl"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        };
+        try { await Throws(() => new BackupCommand("restore", p.Id, entry.PreservedPath, true).RunAsync(catalog, [session])); }
+        finally { journal?.Dispose(); }
+        Equal("one", File.ReadAllText(path));
+        Equal(BackupMode.Restoring, session.Engine.Status.Mode);
+        False(session.IsRunning);
+        False(session.ShouldResume());
+    }),
+    ("Long pipe commands deliver replies and locked sessions never report empty pending lists", async () =>
+    {
+        var area = Path.Combine(root, "lp");
+        var catalog = new FolderCatalog(Path.Combine(area, "a"));
+        var p = catalog.Propose(Path.Combine(area, "s"), Path.Combine(area, "b"), new());
+        catalog.Add(p);
+        await using var session = new FolderSession(catalog, p);
+        var command = new BackupCommand("pending", p.Id);
+        await Throws(() => command.RunAsync(catalog));
+        await Throws(() => new BackupCommand("status").RunAsync(catalog));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var pipe = new CommandPipe(catalog.AppDirectory, async c =>
+        {
+            if (c.Name == "pending") return JsonSerializer.SerializeToElement("live");
+            started.SetResult();
+            await Task.Delay(10500);
+            return JsonSerializer.SerializeToElement(new string('x', 65536));
+        });
+        var slow = CommandPipe.SendAsync(catalog.AppDirectory, new BackupCommand("status"));
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var next = CommandPipe.SendAsync(catalog.AppDirectory, command);
+        Equal(65536, (await slow).GetString()!.Length);
+        try { Equal("live", (await next).GetString()); }
+        catch (SafetyException error) { Equal(L.T("処理中です。しばらくしてから再試行してください。"), error.Message); }
     })
 };
 

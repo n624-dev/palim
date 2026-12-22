@@ -77,6 +77,13 @@ public sealed class BackupWorker(BackupEngine engine) : IAsyncDisposable
                 StatusChanged?.Invoke();
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
+            catch (SourceRestoringException error)
+            {
+                LastError = error.Message;
+                StatusChanged?.Invoke();
+                await Task.Delay(TimeSpan.FromSeconds(1), token);
+                Signal();
+            }
             catch (Exception error)
             {
                 if (engine.Status.MassChange != null)
