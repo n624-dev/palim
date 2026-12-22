@@ -4,6 +4,10 @@ public static class Translations
 {
     public static readonly IReadOnlyDictionary<string, string> English = new Dictionary<string, string>(StringComparer.Ordinal)
     {
+        ["Node.js の依存関係 (node_modules)"] = "Node.js dependencies (node_modules)",
+        ["ビルド出力 (bin, obj, build, dist)"] = "Build outputs (bin, obj, build, dist)",
+        ["一時ファイルとロックファイル (~$*, *.tmp)"] = "Temporary and lock files (~$*, *.tmp)",
+
         // Home
         ["バックアップするフォルダーを追加しましょう"] = "Add a folder to back up",
         ["＋ フォルダーを追加"] = "+ Add folder",

@@ -73,7 +73,7 @@ public sealed class BackupEngine : IDisposable
             }
             foreach (var (relative, record) in state.Files)
                 if (!source.Files.ContainsKey(relative))
-                    changes.Add(new FileChange(relative, profile.Filter.Includes(relative) ? "削除済み・バックアップ保持" : "対象外・バックアップ保持", null, record.BackupHash));
+                    changes.Add(new FileChange(relative, source.Scan.IsExcluded(relative, record.Length) ? "対象外・バックアップ保持" : "削除済み・バックアップ保持", null, record.BackupHash));
             return changes;
         }
         finally { gate.Release(); }
@@ -230,7 +230,11 @@ public sealed class BackupEngine : IDisposable
             foreach (var (relative, record) in state.Files)
                 if (!inventory.Files.ContainsKey(relative))
                 {
-                    if (!profile.Filter.Includes(relative)) continue; // Filtered out is not deleted.
+                    if (inventory.Scan.IsExcluded(relative, record.Length))
+                    {
+                        record.DeletedFromSourceUtc = null;
+                        continue;
+                    }
                     record.DeletedFromSourceUtc ??= DateTimeOffset.UtcNow;
                     changes.Add(new FileChange(relative, "削除済み・バックアップ保持", null, record.BackupHash));
                 }

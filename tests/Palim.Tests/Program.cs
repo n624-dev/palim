@@ -86,6 +86,89 @@ var tests = new (string Name, Func<Task> Run)[]
         Equal(1, summary.Included.Count);
         Equal(3, summary.Excluded.Count);
     }),
+    ("Preset and size exclusions are opt-in and agree with the source summary", () =>
+    {
+        using var fixture = new Fixture(root);
+        var source = fixture.Profile.SourceDirectory;
+        foreach (var name in new[] { "lib/node_modules/a", "BIN/b", "lib/obj/c", "build/d", "dist/e", "x.TMP", "lib/~$x" })
+            fixture.Write(name, "x");
+        fixture.Write("large", "1234");
+        fixture.Write("limit", "123");
+        fixture.Write("empty", "");
+        var old = JsonSerializer.Deserialize<FileFilter>("{}")!;
+        Equal(10, FileInventory.Read(source, filter: old).Files.Count);
+        var filter = old with { EnabledPresets = FileFilter.Presets.Select(p => p.Id).ToArray(), MaxFileSizeBytes = 3 };
+        var summary = SourceSummary.Read(source, filter);
+        Equal("empty,limit", string.Join(',', summary.Included));
+        Equal(8, summary.Excluded.Count);
+        Equal(3L, summary.IncludedBytes);
+        var saved = JsonSerializer.Deserialize<FileFilter>(JsonSerializer.Serialize(filter))!;
+        var inventory = FileInventory.Read(source, filter: saved);
+        Equal("empty,limit", string.Join(',', inventory.Files.Keys.Order()));
+        Equal("lib", inventory.Directories.Single());
+        Equal("empty", SourceSummary.Read(source, filter with { MaxFileSizeBytes = 0 }).Included.Single());
+        return Task.CompletedTask;
+    }),
+    ("Ignore files apply in order within their own subtree, even when excluded themselves", () =>
+    {
+        using var fixture = new Fixture(root);
+        var source = fixture.Profile.SourceDirectory;
+        fixture.Write(".gitignore", "# comment\n.gitignore\n/root.txt\n*.log\ncache/\n!cache/keep\na/**/x?.txt\n");
+        fixture.Write("sub/.gitignore", "!keep.log\n/local\n");
+        string[] included = ["sub/root.txt", "sub/keep.log", "sub/deep/local", "other/local", "cache", "a/x12.txt"];
+        string[] excluded = ["root.txt", "keep.log", "sub/drop.log", "sub/local", "sub/cache/keep", "a/x1.txt", "a/b/c/x2.txt"];
+        foreach (var name in included.Concat(excluded)) fixture.Write(name, "x");
+        Equal(15, FileInventory.Read(source).Files.Count);
+        var filter = new FileFilter { UseGitIgnore = true };
+        var summary = SourceSummary.Read(source, filter);
+        var inventory = FileInventory.Read(source, filter: filter);
+        Equal(included.Length, inventory.Files.Count);
+        Equal(excluded.Length + 2, summary.Excluded.Count);
+        foreach (var name in included)
+        {
+            var relative = name.Replace('/', Path.DirectorySeparatorChar);
+            True(inventory.Files.ContainsKey(relative) && summary.Included.Contains(relative));
+        }
+        return Task.CompletedTask;
+    }),
+    ("An unreadable ignore file stops both scans before recording a deletion", async () =>
+    {
+        using var fixture = new Fixture(root);
+        fixture.Configure(new FileFilter { UseGitIgnore = true });
+        fixture.Write("x", "old");
+        await fixture.Engine.InitializeAsync();
+        await fixture.Engine.ResumeAsync();
+        File.Delete(fixture.Source("x"));
+        fixture.Write(".gitignore", "x");
+        using var locked = File.Open(fixture.Source(".gitignore"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        ThrowsSync(() => SourceSummary.Read(fixture.Profile.SourceDirectory, fixture.Profile.Filter));
+        await Throws(() => fixture.Engine.SyncAsync());
+        Equal(0, fixture.Engine.Status.RetainedDeleted);
+        Equal("old", fixture.ReadBackup("x"));
+    }),
+    ("Preview and sync retain excluded backups and distinguish actual deletions", async () =>
+    {
+        using var fixture = new Fixture(root);
+        foreach (var name in new[] { "large", "sub/x", "cache/y", "a.tmp", "gone" }) fixture.Write(name, "old");
+        await fixture.Engine.InitializeAsync();
+        fixture.Write("large", "larger");
+        fixture.Write("sub/.gitignore", "/x");
+        fixture.Write(".gitignore", "cache/");
+        File.Delete(fixture.Source("cache/y"));
+        File.Delete(fixture.Source("gone"));
+        fixture.Configure(new FileFilter { EnabledPresets = ["temporary"], UseGitIgnore = true, MaxFileSizeBytes = 3 });
+        await fixture.Engine.ResumeAsync();
+        var preview = await fixture.Engine.PreviewAsync();
+        Equal(4, preview.Count(c => c.Action == "対象外・バックアップ保持"));
+        Equal("gone", preview.Single(c => c.Action == "削除済み・バックアップ保持").RelativePath);
+        Equal(1, (await fixture.Engine.SyncAsync()).RetainedDeleted);
+        fixture.Write("gone", "larger");
+        Equal(0, (await fixture.Engine.SyncAsync()).RetainedDeleted);
+        foreach (var name in new[] { "large", "sub/x", "cache/y", "a.tmp", "gone" }) Equal("old", fixture.ReadBackup(name));
+        fixture.Write("large", "new");
+        await fixture.Engine.SyncAsync();
+        Equal("new", fixture.ReadBackup("large"));
+    }),
     ("Folder list migrates one old folder, rejects overlaps and reuses a removed identity", async () =>
     {
         var area = Path.Combine(root, "catalog-" + Guid.NewGuid().ToString("N"));
