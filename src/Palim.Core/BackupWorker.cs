@@ -79,6 +79,12 @@ public sealed class BackupWorker(BackupEngine engine) : IAsyncDisposable
             catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
             catch (Exception error)
             {
+                if (engine.Status.MassChange != null)
+                {
+                    LastError = null;
+                    StatusChanged?.Invoke();
+                    break;
+                }
                 LastError = error.Message;
                 Message?.Invoke(L.T("処理を保留しました: ") + error.Message);
                 StatusChanged?.Invoke();
