@@ -8,6 +8,7 @@ Windows と .NET 10 SDK が必要です。
 dotnet build -c Release
 dotnet run --project tests/Palim.Tests/Palim.Tests.csproj -c Release
 dotnet publish src/Palim.App/Palim.App.csproj -c Release -o artifacts/app
+dotnet publish src/Palim.Cli/Palim.Cli.csproj -c Release -r win-x64 -o artifacts/app
 ```
 
 `artifacts/app/Palim.exe` は、同じディレクトリの依存ファイルと一緒に使います。環境変数 `PALIM_DATA` に別のフォルダーを指定すると、導入済みのアプリと設定を分けて起動できます。

@@ -20,7 +20,7 @@ public sealed partial class BackupEngine : IDisposable
 
     public BackupEngine(BackupProfile profile) : this(profile, null) { }
 
-    internal BackupEngine(BackupProfile profile, FolderCatalog? catalog)
+    internal BackupEngine(BackupProfile profile, FolderCatalog? catalog, bool maintenance = true)
     {
         PathSafety.Validate(profile);
         this.profile = profile;
@@ -63,10 +63,13 @@ public sealed partial class BackupEngine : IDisposable
             }
             foreach (var relative in state.Directories) PathSafety.Resolve(profile.SourceDirectory, relative);
             // Launching the application must not restart a previously running backup.
-            if (state.Mode == BackupMode.Running) { state.Mode = BackupMode.Stopped; Save(); }
+            if (state.Mode == BackupMode.Running) { state.Mode = BackupMode.Stopped; if (maintenance) Save(); }
             UpdateStatus();
-            PurgeCopyStages();
-            CheckRetention(default);
+            if (maintenance)
+            {
+                PurgeCopyStages();
+                CheckRetention(default);
+            }
         }
         catch { processLock.Dispose(); throw; }
     }

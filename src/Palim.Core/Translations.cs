@@ -4,6 +4,22 @@ public static class Translations
 {
     public static readonly IReadOnlyDictionary<string, string> English = new Dictionary<string, string>(StringComparer.Ordinal)
     {
+        ["バックアップの状態とフォルダー ID を表示します。"] = "Show backup status and folder IDs.",
+        ["履歴と退避した版の一覧を表示します。"] = "List history and preserved versions.",
+        ["退避したテキストを読み取ります（最大 256 KiB）。"] = "Read preserved text (up to 256 KiB).",
+        ["退避した版と現在の作業元を比較します。"] = "Compare a preserved version with the current source file.",
+        ["今すぐバックアップを実行します。"] = "Back up now.",
+        ["現在の内容を退避して指定した版に戻し、自動コピーを停止します。"] = "Preserve the current file, restore the selected version and leave automatic copying paused.",
+        ["退避データが変更されています。"] = "Preserved data has changed.",
+        ["読み取れるのは 256 KiB 以下のテキストだけです。"] = "Only text files up to 256 KiB can be read.",
+        ["このツールは許可されていません。"] = "This tool is not allowed.",
+        ["復元には明示的な確認が必要です（--yes）。"] = "Restore requires explicit confirmation (--yes).",
+        ["フォルダー ID を指定してください。"] = "Specify a folder ID.",
+        ["アプリで状態を確認してください。"] = "Check the backup status in the app.",
+        ["コマンドが不正です。"] = "Invalid command.",
+        ["処理中です。"] = "An operation is in progress.",
+        ["JSON が不正です。"] = "Invalid JSON.",
+        ["復元の確認"] = "Confirm restore",
         ["コピー先は登録済みのバックアップに使用されています。"] = "The destination belongs to a registered backup.",
         ["コピー先をすべて読み取れないため、引き継ぎを中止しました。"] = "Takeover stopped because the destination could not be read completely.",
         ["作業元をすべて読み取れないため、引き継ぎを中止しました。"] = "Takeover stopped because the source could not be read completely.",

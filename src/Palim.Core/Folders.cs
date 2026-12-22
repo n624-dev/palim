@@ -3,6 +3,7 @@ namespace Palim.Core;
 public sealed record CatalogData
 {
     public RetentionSettings? Retention { get; init; }
+    public McpPermission McpPermission { get; init; }
     public int SchemaVersion { get; init; } = 1;
     public MassChangeSensitivity MassChangeSensitivity { get; init; } = MassChangeSensitivity.Normal;
     public List<BackupProfile> Folders { get; init; } = [];
@@ -166,18 +167,20 @@ public sealed class FolderSession : IAsyncDisposable
     public event Action? Changed;
     public event Action<string>? Message;
 
-    public FolderSession(FolderCatalog catalog, BackupProfile profile)
+    public FolderSession(FolderCatalog catalog, BackupProfile profile) : this(catalog, profile, true) { }
+
+    internal FolderSession(FolderCatalog catalog, BackupProfile profile, bool maintenance)
     {
         this.catalog = catalog;
         Profile = profile;
-        Open();
+        Open(maintenance);
     }
 
-    private void Open()
+    private void Open(bool maintenance = true)
     {
         try
         {
-            engine = new BackupEngine(Profile, catalog) { ReadSensitivity = () => catalog.MassChangeSensitivity };
+            engine = new BackupEngine(Profile, catalog, maintenance) { ReadSensitivity = () => catalog.MassChangeSensitivity };
             worker = new BackupWorker(engine);
             engine.Message += Forward;
             engine.Progress += value => { progress = value; Changed?.Invoke(); };
@@ -259,7 +262,7 @@ public sealed class FolderSession : IAsyncDisposable
     public bool ShouldResume() => engine != null
         && ResidentPreferences.ShouldResume(catalog.ResumePath(Profile.Id), Profile.Id, engine.Status);
 
-    private void Remember(bool resume)
+    internal void Remember(bool resume)
     {
         var path = catalog.ResumePath(Profile.Id);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);

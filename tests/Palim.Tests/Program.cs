@@ -1437,6 +1437,128 @@ var tests = new (string Name, Func<Task> Run)[]
         Equal(20, (await a.Engine.SyncAsync()).Copied);
         Equal(20, b.MassChange!.Overwrites);
         Equal("old", File.ReadAllText(Path.Combine(second.BackupDirectory, "0.txt")));
+    }),
+    ("MCP permissions persist, filter tools and reject stale calls", async () =>
+    {
+        var catalog = new FolderCatalog(Path.Combine(root, "mc"));
+        Equal(McpPermission.ReadOnly, catalog.McpPermission);
+        var server = new McpServer(c => c.RunAsync(catalog));
+        async Task<JsonElement> Rpc(string method, object? parameters = null)
+        {
+            var output = new StringWriter();
+            var input = JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 1, method, @params = parameters });
+            await server.RunAsync(new StringReader(input), output);
+            return JsonSerializer.Deserialize<JsonElement>(output.ToString()).GetProperty("result");
+        }
+        Equal(McpServer.ProtocolVersion, (await Rpc("initialize")).GetProperty("protocolVersion").GetString());
+        foreach (var level in new[] { McpPermission.Execute, McpPermission.Write, McpPermission.ReadOnly })
+        {
+            catalog.McpPermission = level;
+            Equal(level, new FolderCatalog(catalog.AppDirectory).McpPermission);
+            var names = (await Rpc("tools/list")).GetProperty("tools").EnumerateArray().Select(t => t.GetProperty("name").GetString()).ToArray();
+            Equal(level == McpPermission.Execute, names.Contains("restore"));
+            Equal(level >= McpPermission.Write, names.Contains("backup"));
+            True(names.Contains("read") && names.Contains("history") && names.Contains("diff") && names.Contains("status"));
+            False(names.Contains("snapshot"));
+        }
+        var denied = await Rpc("tools/call", new { name = "backup", arguments = new { folder = "x" } });
+        True(denied.GetProperty("isError").GetBoolean());
+        Equal(L.T("このツールは許可されていません。"), denied.GetProperty("content")[0].GetProperty("text").GetString());
+        ThrowsSync(() => catalog.McpPermission = (McpPermission)99);
+    }),
+    ("Pipe uses the live session, restores with recovery and falls back when closed", async () =>
+    {
+        var area = Path.Combine(root, "pc");
+        var catalog = new FolderCatalog(Path.Combine(area, "a"));
+        var source = Directory.CreateDirectory(Path.Combine(area, "s")).FullName;
+        var profile = catalog.Propose(source, Path.Combine(area, "b"), new FileFilter());
+        catalog.Add(profile);
+        var path = Path.Combine(source, "a.txt");
+        File.WriteAllText(path, "first");
+        Task<JsonElement> Send(string name, string? version = null, bool yes = false, bool mcp = false) =>
+            CommandPipe.SendAsync(catalog.AppDirectory, new BackupCommand(name, profile.Id, version, yes, mcp));
+        await using (var session = new FolderSession(catalog, profile))
+        {
+            await session.Engine.InitializeAsync();
+            await using var pipe = new CommandPipe(catalog.AppDirectory, c => c.RunAsync(catalog, [session]));
+            var version = (await Send("history"))[0].GetProperty("PreservedPath").GetString();
+            Equal("first", (await Send("read", version, mcp: true)).GetProperty("text").GetString());
+            File.WriteAllText(path, "next");
+            True((await Send("diff", version)).GetProperty("Lines").GetArrayLength() > 0);
+            await Throws(() => Send("backup", mcp: true));
+            catalog.McpPermission = McpPermission.Write;
+            Equal(1, (await Send("backup", mcp: true)).GetProperty("Copied").GetInt32());
+            await Throws(() => Send("restore", version));
+            await Throws(() => Send("restore", version, true, true));
+            Equal("next", File.ReadAllText(path));
+            catalog.McpPermission = McpPermission.Execute;
+            var result = await Send("restore", version, true, true);
+            Equal("first", File.ReadAllText(path));
+            Equal("next", File.ReadAllText(Path.Combine(result.GetProperty("OriginalDirectory").GetString()!, "a.txt")));
+            Equal(BackupMode.Stopped, session.Engine.Status.Mode);
+        }
+        Equal(1, (await Send("status")).GetArrayLength());
+        await Send("resume");
+        await using (var session = new FolderSession(catalog, profile)) True(session.ShouldResume());
+        await Send("pause");
+        await using var paused = new FolderSession(catalog, profile);
+        False(paused.ShouldResume());
+    }),
+    ("MCP reads only tracked, intact, bounded history text", async () =>
+    {
+        var area = Path.Combine(root, "mr");
+        var catalog = new FolderCatalog(Path.Combine(area, "a"));
+        var source = Directory.CreateDirectory(Path.Combine(area, "s")).FullName;
+        var profile = catalog.Propose(source, Path.Combine(area, "b"), new FileFilter());
+        catalog.Add(profile);
+        File.WriteAllText(Path.Combine(source, "a.txt"), "text");
+        File.WriteAllText(Path.Combine(source, "b.txt"), new string('x', 256 * 1024 + 1));
+        File.WriteAllBytes(Path.Combine(source, "c.bin"), [0, 1]);
+        await using var session = new FolderSession(catalog, profile);
+        await session.Engine.InitializeAsync();
+        var entries = (await session.Engine.ReadHistoryAsync()).ToDictionary(e => e.RelativePath);
+        Task<JsonElement> Read(string? version) => new BackupCommand("read", profile.Id, version, Mcp: true).RunAsync(catalog, [session]);
+        await Throws(() => Read("../a.txt"));
+        await Throws(() => Read(entries["b.txt"].PreservedPath));
+        await Throws(() => Read(entries["c.bin"].PreservedPath));
+        var a = entries["a.txt"];
+        var past = session.Engine.GetPreservedPath(a)!;
+        File.WriteAllText(past, "changed");
+        await Throws(() => Read(a.PreservedPath));
+        var extra = Path.Combine(Path.GetDirectoryName(past)!, "x.txt");
+        File.WriteAllText(extra, "text");
+        var fake = a with { RelativePath = "x.txt", PreservedPath = Path.GetRelativePath(profile.RecoveryDirectory, extra) };
+        File.AppendAllText(Path.Combine(profile.StateDirectory, "history.jsonl"), JsonSerializer.Serialize(fake) + "\n");
+        await Throws(() => Read(fake.PreservedPath));
+        if (!OperatingSystem.IsWindows())
+        {
+            File.Delete(past);
+            File.CreateSymbolicLink(past, extra);
+            await Throws(() => Read(a.PreservedPath));
+        }
+    }),
+    ("Commands cannot clear a mass change hold or destination review", async () =>
+    {
+        foreach (var mass in new[] { false, true })
+        {
+            var area = Path.Combine(root, mass ? "mh" : "dr");
+            var catalog = new FolderCatalog(Path.Combine(area, "a")) { MassChangeSensitivity = MassChangeSensitivity.High };
+            var source = Directory.CreateDirectory(Path.Combine(area, "s")).FullName;
+            var profile = catalog.Propose(source, Path.Combine(area, "b"), new FileFilter());
+            catalog.Add(profile);
+            for (var i = 0; i < 20; i++) File.WriteAllText(Path.Combine(source, i + ".txt"), "old");
+            await using var session = new FolderSession(catalog, profile);
+            await session.Engine.InitializeAsync();
+            var version = (await session.Engine.ReadHistoryAsync())[0].PreservedPath;
+            for (var i = 0; i < 20; i++) File.WriteAllText(Path.Combine(source, i + ".txt"), "new");
+            var target = Path.Combine(profile.BackupDirectory, "0.txt");
+            if (!mass) File.WriteAllText(target, "external");
+            foreach (var name in new[] { "backup", "resume", "restore", "backup" })
+                await Throws(() => new BackupCommand(name, profile.Id, version, true).RunAsync(catalog, [session]));
+            if (mass) True(session.MassChange != null);
+            else Equal(BackupMode.NeedsReview, session.Engine.Status.Mode);
+            Equal(mass ? "old" : "external", File.ReadAllText(target));
+        }
     })
 };
 

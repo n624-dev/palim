@@ -62,7 +62,7 @@ public sealed record FileDiff(DiffFile Past, DiffFile Current, IReadOnlyList<Dif
         return new(bytes.Length, digest, time, DiffFileKind.Text, text.EndsWith('\n') || text.EndsWith('\r'));
     }
 
-    private static string? Decode(ReadOnlySpan<byte> bytes)
+    internal static string? Decode(ReadOnlySpan<byte> bytes)
     {
         try
         {

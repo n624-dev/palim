@@ -73,3 +73,9 @@
 ## ライセンス
 
 [MIT](LICENSE)
+
+## CLI と MCP
+
+Palim.exe と同じ場所で `palim-cli list --json` を実行するとフォルダー ID が分かります。全体の状態は `status`、個別の操作は `pending`、`history`、`backup`、`pause`、`resume`、`verify` に ID を付けます。履歴の `PreservedPath` を使って `diff ID "PreservedPath"` で比較、`restore ID "PreservedPath" --yes` で復元できます。復元前の内容は退避し、自動コピーは停止します。アプリ終了中の `resume` は一度照合し、次の常駐起動時に再開します。どちらも `PALIM_DATA` を使えます。
+
+`palim-cli mcp` は標準入出力で MCP 2025-11-25 に対応します。初期設定の ReadOnly では状態、履歴、退避済みテキスト（256 KiB 以下）、現在のファイルとの差分を取得できます。Write でコピー、一時停止、再開、整合性確認、Execute で復元（`yes: true`）も許可します。信頼できるクライアントだけを接続してください。

@@ -18,6 +18,8 @@ jobs:
         run: dotnet run --project tests/Palim.Tests/Palim.Tests.csproj -c Release
       - name: Package
         run: dotnet publish src/Palim.App/Palim.App.csproj -c Release -o artifacts/app
+      - name: Package CLI
+        run: dotnet publish src/Palim.Cli/Palim.Cli.csproj -c Release -r win-x64 -o artifacts/app
       - name: Build installers
         shell: pwsh
         run: ./scripts/build-installer.ps1 -Version 1.0.0-dev.0

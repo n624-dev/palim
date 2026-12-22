@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Palim.Core;
+using System.Text.Json;
 
 namespace Palim.App;
 
@@ -19,6 +20,7 @@ public sealed class MainWindow : Window
     private bool closing;
     private bool trayHintShown;
     private readonly Tray tray;
+    private readonly CommandPipe commands;
     private readonly HashSet<string> announced = [];
     public AppModel Model { get; }
 
@@ -44,10 +46,28 @@ public sealed class MainWindow : Window
         AppWindow.Closing += OnClosing;
 
         tray = new Tray(WinRT.Interop.WindowNative.GetWindowHandle(this), Path.Combine(AppContext.BaseDirectory, "app.ico"));
+        commands = new CommandPipe(Model.Catalog.AppDirectory, HandleCommandAsync);
         tray.Open += BringForward;
         tray.Menu = TrayMenu;
         // Never hold up shutdown; give an in-flight copy a moment to finish.
         tray.SessionEnding += () => Task.Run(Model.ShutdownAsync).Wait(TimeSpan.FromSeconds(4));
+    }
+
+    private Task<JsonElement> HandleCommandAsync(BackupCommand command)
+    {
+        var done = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!DispatcherQueue.TryEnqueue(async () =>
+        {
+            if (busy) { done.SetException(new SafetyException(L.T("処理中です。"))); return; }
+            var sessions = Model.Sessions.ToArray();
+            await RunAsync(async () =>
+            {
+                try { done.SetResult(await Task.Run(() => command.RunAsync(Model.Catalog, sessions))); }
+                catch (Exception error) { done.SetException(error); }
+            });
+            UpdateTray();
+        })) done.SetException(new SafetyException(L.T("処理中です。")));
+        return done.Task;
     }
 
     private IReadOnlyList<(string, Action)> TrayMenu()
@@ -183,6 +203,8 @@ public sealed class MainWindow : Window
         }
         busy = true;
         host.IsEnabled = false;
+        try { await commands.DisposeAsync(); }
+        catch (Exception error) { Model.Write(error.Message); }
         try { await Model.ShutdownAsync(); }
         catch (Exception error) { Model.Write(error.Message); }
         closing = true;
