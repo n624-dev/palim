@@ -222,8 +222,12 @@ internal static class HomeViews
             var status = new StatusMark(20);
             var state = Ui.Text("", "Sub");
             var (main, updateMain) = MainAction(window, session);
+            var target = Ui.Text(Ui.ShortPath(session.Profile.BackupDirectory));
+            target.TextTrimming = TextTrimming.CharacterEllipsis;
+            target.TextWrapping = TextWrapping.NoWrap;
+            ToolTipService.SetToolTip(target, session.Profile.BackupDirectory);
             var row = Ui.Columns(12, (status, -1), (Ui.Text(session.Name, "BodyStrongTextBlockStyle"), 110),
-                (Ui.Stack(2, Ui.Text(Ui.ShortPath(session.Profile.BackupDirectory)), state), 0), (Ui.Row(8, main, Menu(window, session)), -1));
+                (Ui.Stack(2, target, state), 0), (Ui.Row(8, main, Menu(window, session)), -1));
             list.Items.Add(new ListViewItem { Content = row, Tag = session, HorizontalContentAlignment = HorizontalAlignment.Stretch, Padding = new Thickness(12, 8, 12, 8) });
             rows.Add(() => { status.Show(session.Health); state.Text = Ui.Describe(session); updateMain(); });
         }
@@ -268,11 +272,13 @@ internal static class HomeViews
             var state = Ui.Text("", "Sub");
             var (main, updateMain) = MainAction(window, session);
             var header = Ui.Columns(12, (status, -1), (Ui.Text(session.Name, "BodyStrongTextBlockStyle"), -1), (state, 0));
+            var body = Ui.Stack(8, Ui.Text($"{session.Profile.SourceDirectory} → {Ui.ShortPath(session.Profile.BackupDirectory)}", "Sub"), Ui.Row(8, main, Menu(window, session)));
+            body.Margin = new Thickness(0, 8, 0, 0); // Keeps the opened text clear of the header.
             panel.Children.Add(new Expander
             {
                 Header = header, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
                 IsExpanded = window.Model.Sessions.Count == 1,
-                Content = Ui.Stack(8, Ui.Text($"{session.Profile.SourceDirectory} → {Ui.ShortPath(session.Profile.BackupDirectory)}", "Sub"), Ui.Row(8, main, Menu(window, session)))
+                Content = body
             });
             rows.Add(() => { status.Show(session.Health); state.Text = Ui.Describe(session); updateMain(); });
         }
