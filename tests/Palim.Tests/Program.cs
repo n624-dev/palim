@@ -305,11 +305,159 @@ var tests = new (string Name, Func<Task> Run)[]
         fixture.Write("x.txt", "after");
         using (var held = new FileStream(fixture.Source("x.txt"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
         {
-            await Throws(() => fixture.Engine.SyncAsync());
+            fixture.Write("other.txt", "other");
+            var successful = fixture.Engine.LastSuccessfulScanUtc;
+            True(successful != null);
+            Equal(1, (await fixture.Engine.SyncAsync()).Copied);
+            Equal("other", fixture.ReadBackup("other.txt"));
             Equal("before", fixture.ReadBackup("x.txt"));
+            Equal(0, fixture.Engine.Status.RetainedDeleted);
+            var pending = fixture.Engine.PendingFiles.Single();
+            Equal("x.txt", pending.RelativePath);
+            True(pending.Reason.Length > 0);
+            fixture.Reopen();
+            Equal(pending, fixture.Engine.PendingFiles.Single());
+            await fixture.Engine.ResumeAsync();
+            await fixture.Engine.SyncAsync();
+            Equal(pending, fixture.Engine.PendingFiles.Single());
+            Equal(successful, fixture.Engine.LastSuccessfulScanUtc);
+            Equal(pending, (await fixture.Engine.PreviewAsync()).Single(c => c.RelativePath == "x.txt").Pending);
         }
         Equal(1, (await fixture.Engine.SyncAsync()).Copied);
         Equal("after", fixture.ReadBackup("x.txt"));
+        Equal(0, fixture.Engine.Status.PendingCount);
+        Equal(fixture.Engine.Status.LastScanUtc, fixture.Engine.LastSuccessfulScanUtc);
+    }),
+    ("Initial copy, preview and summary skip individual held files", async () =>
+    {
+        using var fixture = new Fixture(root);
+        fixture.Write("first.txt", "one");
+        fixture.Write("second.txt", "two");
+        fixture.Write("third.txt", "three");
+        fixture.WriteBackup("second.txt", "two");
+        using (File.Open(fixture.Source("first.txt"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        using (File.Open(fixture.Backup("second.txt"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var summary = SourceSummary.Read(fixture.Profile.SourceDirectory, new FileFilter());
+            Equal(2, summary.Included.Count);
+            Equal("first.txt", summary.PendingFiles.Single().RelativePath);
+            Equal(2, (await fixture.Engine.PreviewAsync()).Count(c => c.Action == L.T("保留中")));
+            var checkpoint = await fixture.Engine.InitializeAsync();
+            Equal("two", File.ReadAllText(Path.Combine(checkpoint, "second.txt")));
+            Equal("three", fixture.ReadBackup("third.txt"));
+            Equal(2, fixture.Engine.Status.PendingCount);
+            True(fixture.Engine.LastSuccessfulScanUtc == null);
+            await fixture.Engine.ResumeAsync();
+            await fixture.Engine.SyncAsync();
+            Equal(2, fixture.Engine.Status.PendingCount);
+        }
+        Equal(1, (await fixture.Engine.SyncAsync()).Copied);
+        Equal(0, fixture.Engine.Status.PendingCount);
+        Equal("one", fixture.ReadBackup("first.txt"));
+    }),
+    ("Locked destination delays review without authorizing overwrite", async () =>
+    {
+        using var fixture = new Fixture(root);
+        fixture.Write("item.txt", "original");
+        await fixture.Engine.InitializeAsync();
+        fixture.WriteBackup("item.txt", "external");
+        fixture.Write("other.txt", "other");
+        using (File.Open(fixture.Backup("item.txt"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            await fixture.Engine.ResumeAsync();
+            Equal(1, (await fixture.Engine.SyncAsync()).Copied);
+            Equal("item.txt", fixture.Engine.PendingFiles.Single().RelativePath);
+        }
+        await Throws(() => fixture.Engine.SyncAsync());
+        Equal(BackupMode.NeedsReview, fixture.Engine.Status.Mode);
+        Equal("external", fixture.ReadBackup("item.txt"));
+    }),
+    ("Read-only destination is pending until writable", async () =>
+    {
+        using var fixture = new Fixture(root);
+        fixture.Write("item.txt", "old");
+        await fixture.Engine.InitializeAsync();
+        await fixture.Engine.ResumeAsync();
+        fixture.Write("item.txt", "new");
+        fixture.Write("other.txt", "other");
+        var path = fixture.Backup("item.txt");
+        var attributes = File.GetAttributes(path);
+        File.SetAttributes(path, attributes | FileAttributes.ReadOnly);
+        try
+        {
+            Equal(1, (await fixture.Engine.SyncAsync()).Copied);
+            Equal("old", fixture.ReadBackup("item.txt"));
+            Equal(L.T("アクセスが拒否されました。"), fixture.Engine.PendingFiles.Single().Reason);
+        }
+        finally { File.SetAttributes(path, attributes); }
+        Equal(1, (await fixture.Engine.SyncAsync()).Copied);
+        Equal("new", fixture.ReadBackup("item.txt"));
+    }),
+    ("A destination locked after preflight holds only that update", async () =>
+    {
+        using var fixture = new Fixture(root);
+        fixture.Write("first.txt", "old");
+        await fixture.Engine.InitializeAsync();
+        await fixture.Engine.ResumeAsync();
+        fixture.Write("first.txt", "new");
+        fixture.Write("second.txt", "other");
+        FileStream? held = null;
+        void Hold(CopyProgress? progress)
+        {
+            if (progress?.CurrentFile == "first.txt")
+                held = File.Open(fixture.Backup("first.txt"), FileMode.Open, FileAccess.Read, FileShare.None);
+        }
+        fixture.Engine.Progress += Hold;
+        try
+        {
+            Equal(1, (await fixture.Engine.SyncAsync()).Copied);
+            Equal("first.txt", fixture.Engine.PendingFiles.Single().RelativePath);
+            Equal("other", fixture.ReadBackup("second.txt"));
+        }
+        finally { fixture.Engine.Progress -= Hold; held?.Dispose(); }
+        Equal("old", fixture.ReadBackup("first.txt"));
+        Equal(1, (await fixture.Engine.SyncAsync()).Copied);
+        Equal("new", fixture.ReadBackup("first.txt"));
+    }),
+    ("Older state uses the previous complete comparison as the last successful scan", async () =>
+    {
+        using var fixture = new Fixture(root);
+        fixture.Write("item.txt", "original");
+        await fixture.Engine.InitializeAsync();
+        await fixture.Engine.ResumeAsync();
+        var scan = await fixture.Engine.SyncAsync();
+        await fixture.Engine.StopAsync();
+        fixture.Engine.Dispose();
+        var path = Path.Combine(fixture.Profile.StateDirectory, "state.json");
+        var state = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+        state.Remove("PendingFiles");
+        state.Remove("LastSuccessfulScanUtc");
+        File.WriteAllText(path, state.ToJsonString());
+        fixture.Reopen();
+        Equal(0, fixture.Engine.PendingCount);
+        Equal(scan.CompletedUtc, fixture.Engine.LastSuccessfulScanUtc);
+    }),
+    ("Worker retries a held destination without a source notification", async () =>
+    {
+        using var fixture = new Fixture(root);
+        fixture.Write("item.txt", "old");
+        await fixture.Engine.InitializeAsync();
+        fixture.Engine.Dispose();
+        var catalog = new FolderCatalog(Path.Combine(fixture.Root, "app"));
+        await using var session = new FolderSession(catalog, fixture.Profile with { ScanIntervalSeconds = 300 });
+        fixture.Write("item.txt", "new");
+        using (File.Open(fixture.Backup("item.txt"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            await session.StartAsync();
+            for (var i = 0; i < 100 && session.Status?.LastScanUtc == null; i++) await Task.Delay(100);
+            True(session.Status?.LastScanUtc != null);
+            Equal(1, session.PendingCount);
+            Equal(FolderHealth.NeedsAttention, session.Health);
+        }
+        for (var i = 0; i < 250 && session.Health != FolderHealth.UpToDate; i++) await Task.Delay(100);
+        Equal(FolderHealth.UpToDate, session.Health);
+        Equal(0, session.PendingCount);
+        Equal("new", fixture.ReadBackup("item.txt"));
     }),
     ("Destination review recovery preserves external version before resync", async () =>
     {

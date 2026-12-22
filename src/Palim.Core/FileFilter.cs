@@ -32,6 +32,8 @@ public sealed record FileFilter
 
 public sealed record SourceSummary(IReadOnlyList<string> Included, IReadOnlyList<string> Excluded, long IncludedBytes)
 {
+    public IReadOnlyList<PendingFile> PendingFiles { get; init; } = [];
+
     /// <summary>Counts what would be copied, without reading file contents.</summary>
     public static SourceSummary Read(string root, FileFilter filter, CancellationToken token = default)
     {
@@ -40,6 +42,7 @@ public sealed record SourceSummary(IReadOnlyList<string> Included, IReadOnlyList
         if (!Directory.Exists(root)) throw new SafetyException(L.F($"フォルダーが見つかりません: {root}"));
         var included = new List<string>();
         var excluded = new List<string>();
+        var held = new PendingSet([]);
         long bytes = 0;
         var pending = new Stack<(string Path, bool Skipped)>();
         pending.Push((root, false));
@@ -58,14 +61,19 @@ public sealed record SourceSummary(IReadOnlyList<string> Included, IReadOnlyList
                 }
                 else if (!directory.Skipped && filter.Includes(relative))
                 {
-                    included.Add(relative);
-                    bytes += ((FileInfo)entry).Length;
+                    try
+                    {
+                        using var input = FileInventory.OpenStable(entry.FullName);
+                        bytes += input.Length;
+                        included.Add(relative);
+                    }
+                    catch (Exception error) when (held.Record(relative, error)) { }
                 }
                 else excluded.Add(relative);
             }
         }
         included.Sort(StringComparer.OrdinalIgnoreCase);
         excluded.Sort(StringComparer.OrdinalIgnoreCase);
-        return new SourceSummary(included, excluded, bytes);
+        return new SourceSummary(included, excluded, bytes) { PendingFiles = held.Files };
     }
 }

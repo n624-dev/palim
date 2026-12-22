@@ -4,6 +4,10 @@ public static class Translations
 {
     public static readonly IReadOnlyDictionary<string, string> English = new Dictionary<string, string>(StringComparer.Ordinal)
     {
+        ["アクセスが拒否されました。"] = "Access denied.",
+        ["ファイルが使用中です。"] = "File in use.",
+        ["保留中"] = "Pending",
+        ["{0} 件のファイルのコピーを保留しています。"] = "{0} files pending copy.",
         // Home
         ["バックアップするフォルダーを追加しましょう"] = "Add a folder to back up",
         ["＋ フォルダーを追加"] = "+ Add folder",
