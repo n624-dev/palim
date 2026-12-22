@@ -8,7 +8,8 @@ internal sealed class Tray : IDisposable
     private const uint Callback = 0x8001, AddIcon = 0, ModifyIcon = 1, DeleteIcon = 2;
     private readonly IntPtr window;
     private readonly string folder;
-    private readonly Dictionary<string, IntPtr> icons = [];
+    private readonly Dictionary<(string File, int Size), IntPtr> icons = [];
+    private string file = "app.ico";
     private IntPtr icon;
     private readonly uint taskbarCreated = RegisterWindowMessageW("TaskbarCreated");
     private readonly SubclassProcedure procedure; // Kept alive while the window can call it.
@@ -23,15 +24,16 @@ internal sealed class Tray : IDisposable
     {
         this.window = window;
         this.folder = folder;
-        icon = Load("app.ico");
+        icon = Load(file);
         procedure = Handle;
         SetWindowSubclass(window, procedure, 1, 0);
         Send(AddIcon);
     }
 
     /// <summary>Shows one of the .ico files next to the app (the state is drawn into it) with its tooltip.</summary>
-    public void SetState(string file, string text)
+    public void SetState(string name, string text)
     {
+        file = name;
         var next = Load(file);
         if (next == IntPtr.Zero) next = icon;
         if (next == icon && text == tip) return;
@@ -39,10 +41,13 @@ internal sealed class Tray : IDisposable
         Send(ModifyIcon);
     }
 
-    private IntPtr Load(string file)
+    // The size follows the taskbar's current scaling, which can change while running.
+    private IntPtr Load(string name)
     {
-        if (!icons.TryGetValue(file, out var loaded))
-            icons[file] = loaded = LoadImageW(IntPtr.Zero, Path.Combine(folder, file), 1, GetSystemMetrics(49), GetSystemMetrics(50), 0x10);
+        var taskbar = FindWindowW("Shell_TrayWnd", null);
+        var size = GetSystemMetricsForDpi(49, GetDpiForWindow(taskbar == IntPtr.Zero ? window : taskbar)); // SM_CXSMICON
+        if (!icons.TryGetValue((name, size), out var loaded))
+            icons[(name, size)] = loaded = LoadImageW(IntPtr.Zero, Path.Combine(folder, name), 1, size, size, 0x10);
         return loaded;
     }
 
@@ -70,6 +75,7 @@ internal sealed class Tray : IDisposable
             return IntPtr.Zero;
         }
         if (message == taskbarCreated) Send(AddIcon); // Explorer restarted.
+        if (message is 0x1A or 0x7E or 0x2E0) SetState(file, tip); // settings, display or DPI changed
         if (message == 0x16 && wParam != IntPtr.Zero) SessionEnding?.Invoke(); // WM_ENDSESSION
         return DefSubclassProc(handle, message, wParam, lParam);
     }
@@ -122,7 +128,9 @@ internal sealed class Tray : IDisposable
     [DllImport("comctl32.dll")] private static extern IntPtr DefSubclassProc(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern uint RegisterWindowMessageW(string name);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr LoadImageW(IntPtr instance, string name, uint type, int width, int height, uint flags);
-    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] private static extern int GetSystemMetricsForDpi(int index, uint dpi);
+    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindowW(string className, string? title);
     [DllImport("user32.dll")] private static extern bool DestroyIcon(IntPtr icon);
     [DllImport("user32.dll")] private static extern IntPtr CreatePopupMenu();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool AppendMenuW(IntPtr menu, uint flags, nuint id, string text);
