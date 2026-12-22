@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using Palim.Core;
 
@@ -1138,6 +1139,83 @@ var tests = new (string Name, Func<Task> Run)[]
             .SetValue(fixture.Engine, DateTimeOffset.UtcNow.AddDays(-1));
         Equal(1, (await fixture.Engine.SyncAsync()).Copied);
         Equal("third", fixture.ReadBackup(name));
+    }),
+    ("Diff numbers changes across encodings and repeated lines", async () =>
+    {
+        using var fixture = new Fixture(root);
+        var past = fixture.Source("a");
+        var current = fixture.Source("b");
+        File.WriteAllText(past, "日本語\r\nx\r\ny\r\nx\r\n", new UTF8Encoding(false));
+        foreach (var encoding in new[] { Encoding.UTF8, Encoding.Unicode, Encoding.BigEndianUnicode,
+            CodePagesEncodingProvider.Instance.GetEncoding(932)! })
+        {
+            File.WriteAllText(current, "日本語\nz\ny\nx", encoding);
+            var diff = await FileDiff.CompareAsync(past, current);
+            Equal(true, diff.Past.EndsWithNewline);
+            Equal(false, diff.Current.EndsWithNewline);
+            True(diff.Lines.SequenceEqual(new DiffLine[]
+            {
+                new(DiffLineKind.Unchanged, 1, 1, "日本語"),
+                new(DiffLineKind.Removed, 2, null, "x"),
+                new(DiffLineKind.Added, null, 2, "z"),
+                new(DiffLineKind.Unchanged, 3, 3, "y"),
+                new(DiffLineKind.Unchanged, 4, 4, "x")
+            }));
+        }
+        fixture.Write("a", "a\nb\na\nc");
+        fixture.Write("b", "b\na\nd");
+        var lines = (await FileDiff.CompareAsync(past, current)).Lines;
+        Equal(5, lines.Count);
+        Equal(new DiffLine(DiffLineKind.Unchanged, 3, 2, "a"), lines[2]);
+        fixture.Write("a", "");
+        Equal(3, (await FileDiff.CompareAsync(past, current)).Lines.Count);
+        Equal(3, (await FileDiff.CompareAsync(current, past)).Lines.Count);
+        Equal(0, (await FileDiff.CompareAsync(past, past)).Lines.Count);
+    }),
+    ("Diff reports metadata for binary and oversized files", async () =>
+    {
+        using var fixture = new Fixture(root);
+        var past = fixture.Source("a");
+        var current = fixture.Source("b");
+        fixture.Write("a", "a\0b");
+        fixture.Write("b", new string('x', 2 * 1024 * 1024 + 1));
+        var diff = await FileDiff.CompareAsync(past, current);
+        Equal(0, diff.Lines.Count);
+        Equal(new DiffFile(3, FileInventory.HashIfExists(past)!, File.GetLastWriteTimeUtc(past), DiffFileKind.Binary, null), diff.Past);
+        Equal(new DiffFile(2097153, FileInventory.HashIfExists(current)!, File.GetLastWriteTimeUtc(current), DiffFileKind.TooLarge, null), diff.Current);
+        fixture.Write("a", new string('\n', 20000));
+        fixture.Write("b", new string('\n', 20001));
+        diff = await FileDiff.CompareAsync(past, current);
+        Equal(DiffFileKind.Text, diff.Past.Kind);
+        Equal(DiffFileKind.TooLarge, diff.Current.Kind);
+        Equal(0, diff.Lines.Count);
+    }),
+    ("Viewer gets isolated read-only copies and links are refused", async () =>
+    {
+        using var fixture = new Fixture(root);
+        fixture.Write("a", "old");
+        fixture.Write("b", "new");
+        var past = fixture.Source("a");
+        var current = fixture.Source("b");
+        var pair = await DiffCopies.CreateAsync(past, current);
+        using (pair)
+        {
+            True(new FileInfo(pair.PastPath).IsReadOnly && new FileInfo(pair.CurrentPath).IsReadOnly);
+            False(new FileInfo(past).IsReadOnly || new FileInfo(current).IsReadOnly);
+            fixture.Write("b", "later");
+            Equal("old", File.ReadAllText(pair.PastPath));
+            Equal("new", File.ReadAllText(pair.CurrentPath));
+        }
+        False(Directory.Exists(Path.GetDirectoryName(pair.PastPath)));
+        Equal("old", fixture.ReadSource("a"));
+        Equal("later", fixture.ReadSource("b"));
+        if (!OperatingSystem.IsWindows())
+        {
+            var link = fixture.Source("link");
+            File.CreateSymbolicLink(link, past);
+            await Throws(() => FileDiff.CompareAsync(link, current));
+            await Throws(() => DiffCopies.CreateAsync(current, link));
+        }
     })
 };
 
