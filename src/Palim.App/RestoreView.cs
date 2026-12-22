@@ -102,6 +102,7 @@ internal static class RestoreView
             applying = true;
             var receipt = await Task.Run(() => session.Engine.ApplyRestoreAsync(plan));
             window.Model.Write(L.F($"{session.Name}: 復元前のファイル: {receipt.OriginalDirectory}"));
+            if (receipt.Warning is { } warning) await window.AlertAsync(L.T("戻しました"), warning);
         }
         finally
         {

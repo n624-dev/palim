@@ -123,6 +123,7 @@ public static class Translations
         ["退避した内容が壊れているため、比較できません。"] = "The preserved copy is damaged and cannot be compared.",
         ["ないファイルだけ戻しますか？"] = "Restore only the missing files?",
         ["{0} 件を作業元へ戻します。引き継ぎはしません。"] = "{0} files will be restored to the source. The backup is not taken over.",
+        ["読めないスナップショットが{0}件あります"] = "Unreadable snapshots: {0}",
         // Home
         ["バックアップするフォルダーを追加しましょう"] = "Add a folder to back up",
         ["＋ フォルダーを追加"] = "+ Add folder",

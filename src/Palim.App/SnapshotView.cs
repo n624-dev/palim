@@ -11,7 +11,8 @@ internal static class SnapshotView
 
     private static async Task ShowAsync(MainWindow window, FolderSession session)
     {
-        var snapshots = (await Task.Run(() => session.Engine.ListSnapshotsAsync())).OrderByDescending(s => s.CreatedUtc).ToArray();
+        var found = await Task.Run(() => session.Engine.ListSnapshotsWithDiagnosticsAsync());
+        var snapshots = found.Snapshots.OrderByDescending(s => s.CreatedUtc).ToArray();
         var list = new ListView { SelectionMode = ListViewSelectionMode.Single };
         foreach (var snapshot in snapshots)
         {
@@ -69,6 +70,17 @@ internal static class SnapshotView
             grid.RowDefinitions.Add(new RowDefinition { Height = i == 1 ? new GridLength(1, GridUnitType.Star) : GridLength.Auto });
             Grid.SetRow((FrameworkElement)rows[i], i);
             grid.Children.Add(rows[i]);
+        }
+        if (found.DamagedManifests.Count > 0)
+        {
+            var damaged = new InfoBar
+            {
+                IsOpen = true, IsClosable = false, Severity = InfoBarSeverity.Warning,
+                Title = L.F($"読めないスナップショットが{found.DamagedManifests.Count}件あります")
+            };
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            Grid.SetRow(damaged, rows.Length);
+            grid.Children.Add(damaged);
         }
         window.Show(grid);
     }

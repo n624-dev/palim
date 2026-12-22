@@ -49,7 +49,7 @@ internal static class HistoryView
         {
             var chosen = Chosen();
             // An update preserves what was there before it, so say that instead of "this version".
-            restore.Content = chosen?.Kind is HistoryKind.Updated or HistoryKind.Restored ? L.T("変更前に戻す") : L.T("この版に戻す");
+            restore.Content = chosen?.PreservesPreviousVersion == true ? L.T("変更前に戻す") : L.T("この版に戻す");
             try { restore.IsEnabled = chosen != null && session.Engine.GetPreservedPath(chosen) != null; }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
             {
