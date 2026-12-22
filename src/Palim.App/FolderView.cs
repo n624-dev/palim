@@ -183,6 +183,6 @@ internal static class FolderView
         Recount();
     }
 
-    private static string Size(long bytes) => bytes == 0 ? "0 KB" : bytes < 1024 * 1024 ? $"{Math.Max(1, bytes / 1024)} KB"
+    internal static string Size(long bytes) => bytes == 0 ? "0 KB" : bytes < 1024 * 1024 ? $"{Math.Max(1, bytes / 1024)} KB"
         : bytes < 1024L * 1024 * 1024 ? $"{bytes / 1048576.0:0.0} MB" : $"{bytes / 1073741824.0:0.0} GB";
 }

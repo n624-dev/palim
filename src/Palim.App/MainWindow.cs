@@ -55,11 +55,13 @@ public sealed class MainWindow : Window
         var entries = new List<(string, Action)> { (L.T("開く"), BringForward) };
         if (!busy && Model.Sessions.Any(s => s.IsRunning))
             entries.Add((L.T("すべて一時停止"), () => Run(async () => { foreach (var s in Model.Sessions.Where(s => s.IsRunning).ToArray()) await s.PauseAsync(); })));
-        else if (!busy && Model.Sessions.Any(s => s.Status is { Initialized: true, Mode: BackupMode.Stopped }))
-            entries.Add((L.T("すべて再開"), () => Run(async () => { foreach (var s in Model.Sessions.Where(s => s.Status is { Initialized: true, Mode: BackupMode.Stopped }).ToArray()) await s.StartAsync(); })));
+        else if (!busy && Model.Sessions.Any(HomeViews.CanResume))
+            entries.Add((L.T("すべて再開"), () => Run(async () => { foreach (var s in Model.Sessions.Where(HomeViews.CanResume).ToArray()) await s.StartAsync(); })));
         entries.Add((L.T("終了"), RequestExit));
         return entries;
     }
+
+    private const string HeldKey = ":mass";
 
     private void UpdateTray()
     {
@@ -70,6 +72,9 @@ public sealed class MainWindow : Window
             : health.All(h => h == FolderHealth.UpToDate) ? L.T("すべて最新です") : L.T("一時停止中")));
         foreach (var session in Model.Sessions)
         {
+            if (session.MassChange == null) announced.Remove(session.Profile.Id + HeldKey);
+            else if (announced.Add(session.Profile.Id + HeldKey))
+                tray.Notify(L.F($"{session.Name}: 大量の変更を検出し、コピーを止めました。"));
             if (session.Status?.Mode != BackupMode.NeedsReview) announced.Remove(session.Profile.Id);
             else if (announced.Add(session.Profile.Id))
                 tray.Notify(L.F($"{session.Name}: コピー先の変更を検出し、上書きを止めました。"));

@@ -20,8 +20,68 @@ internal static class SettingsView
         catch (Exception error) { window.Model.Write(L.T("自動起動の設定を確認できません: ") + error.Message); }
         autostart.Toggled += (_, _) => window.Run(() => { Autostart.Set(autostart.IsOn); return Task.CompletedTask; });
 
+        var sensitivity = new ComboBox { Header = L.T("大量の変更の検知"), MinWidth = 200 };
+        foreach (var label in new[] { L.T("オフ"), L.T("低"), L.T("普通"), L.T("高") }) sensitivity.Items.Add(label);
+        sensitivity.SelectedIndex = (int)window.Model.Catalog.MassChangeSensitivity;
+        sensitivity.SelectionChanged += (_, _) => window.Run(() =>
+        {
+            window.Model.Catalog.MassChangeSensitivity = (MassChangeSensitivity)sensitivity.SelectedIndex;
+            return Task.CompletedTask;
+        });
+
         window.Show(Ui.Scroll(Ui.Stack(14, Ui.Text(L.T("設定"), "Title"), Ui.Card(layout), Ui.Card(autostart),
+            Ui.Card(sensitivity), Ui.Card(Retention(window)),
             Ui.Button(L.T("戻る"), window.ShowHome))));
+    }
+
+    private static FrameworkElement Retention(MainWindow window)
+    {
+        int?[] choices = [null, 90, 60, 30];
+        var days = new ComboBox { Header = L.T("退避データの保持期間"), MinWidth = 200 };
+        foreach (var label in new[] { L.T("無期限"), L.T("90日"), L.T("60日"), L.T("30日") }) days.Items.Add(label);
+        var size = new NumberBox { Header = L.T("フォルダーごとの容量の上限（GB、空欄は無制限）"), Minimum = 1, Maximum = 1_000_000 };
+        var reverting = false;
+
+        void Load()
+        {
+            var current = window.Model.Catalog.Retention;
+            reverting = true;
+            days.SelectedIndex = Math.Max(0, Array.IndexOf(choices, current.Days));
+            size.Value = current.MaxBytes is { } bytes ? bytes / 1073741824.0 : double.NaN;
+            reverting = false;
+        }
+
+        void Apply()
+        {
+            if (reverting || days.SelectedIndex < 0) return;
+            var settings = new RetentionSettings(choices[days.SelectedIndex],
+                double.IsNaN(size.Value) ? null : (long)(size.Value * 1073741824));
+            if (settings == window.Model.Catalog.Retention) return;
+            window.Run(async () =>
+            {
+                // Deleting preserved data cannot be undone, so ask before a setting that would.
+                var count = 0;
+                long bytes = 0;
+                foreach (var session in window.Model.Sessions.Where(s => s.Status != null).ToArray())
+                {
+                    var preview = await Task.Run(() => session.Engine.PreviewRetentionAsync(settings));
+                    count += preview.DeleteCount;
+                    bytes += preview.DeleteBytes;
+                }
+                if (count > 0 && !await window.AskAsync(L.T("古い退避データを削除しますか？"),
+                        L.F($"{count} 件（{FolderView.Size(bytes)}）が削除されます。元に戻せません。"), L.T("削除する")))
+                {
+                    Load();
+                    return;
+                }
+                window.Model.Catalog.SetRetention(settings);
+            });
+        }
+
+        Load();
+        days.SelectionChanged += (_, _) => Apply();
+        size.ValueChanged += (_, _) => Apply();
+        return Ui.Stack(10, days, size);
     }
 
     public static void Records(MainWindow window)

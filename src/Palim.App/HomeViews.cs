@@ -37,7 +37,7 @@ internal static class HomeViews
         {
             var running = window.Model.Sessions.Where(s => s.IsRunning).ToArray();
             if (running.Length > 0) foreach (var session in running) await session.PauseAsync();
-            else foreach (var session in window.Model.Sessions.Where(s => s.Status is { Initialized: true, Mode: BackupMode.Stopped })) await session.StartAsync();
+            else foreach (var session in window.Model.Sessions.Where(CanResume)) await session.StartAsync();
         });
         void Update()
         {
@@ -70,6 +70,7 @@ internal static class HomeViews
         {
             if (session.Health == FolderHealth.NotReady) window.Run(session.InitializeAndStartAsync);
             else if (session.Status?.Mode == BackupMode.NeedsReview) window.Run(() => KeepComputerVersionAsync(window, session));
+            else if (HeldForReview(session)) window.Run(() => ReviewMassChangeAsync(window, session));
             else if (ShowsPending(session)) window.Run(() => ShowPendingAsync(window, session));
             else RestoreView.Open(window, session);
         };
@@ -77,11 +78,47 @@ internal static class HomeViews
         {
             button.Content = session.Health == FolderHealth.NotReady ? L.T("もう一度コピー")
                 : session.Status?.Mode == BackupMode.NeedsReview ? L.T("確認して続ける")
+                : HeldForReview(session) ? L.T("変更を確認")
                 : session.Status?.Mode == BackupMode.Restoring ? L.T("復元を続ける")
                 : ShowsPending(session) ? L.T("保留を見る") : L.T("ファイルを戻す");
             button.IsEnabled = session.Status != null;
         }
         return (button, Update);
+    }
+
+    // A folder held for a mass change waits for its own confirmation.
+    internal static bool CanResume(FolderSession session) =>
+        session.Status is { Initialized: true, Mode: BackupMode.Stopped, MassChange: null };
+
+    private static bool HeldForReview(FolderSession session) =>
+        session.MassChange != null && session.Status?.Mode == BackupMode.Stopped;
+
+    private static async Task ReviewMassChangeAsync(MainWindow window, FolderSession session)
+    {
+        if (session.MassChange is not { } held) return;
+        var list = new ListView { ItemsSource = held.Paths, SelectionMode = ListViewSelectionMode.None, Height = 240 };
+        var summary = Ui.Text(L.F($"上書き {held.Overwrites} 件、削除 {held.Deletions} 件。続けると、上書き前の内容を退避してコピー先を更新します。"));
+        if (!await window.AskAsync(L.F($"{session.Name}: 大量の変更があります"), Ui.Stack(10, summary, list), L.T("このままコピーする"))) return;
+        await session.ApproveMassChange();
+        await session.StartAsync();
+    }
+
+    private static async Task VerifyAsync(MainWindow window, FolderSession session)
+    {
+        var report = await session.VerifyIntegrityAsync();
+        if (report.Problems.Count == 0 && report.HistoryComplete)
+        {
+            await window.AlertAsync(L.T("問題はありません"), L.F($"{report.VerifiedCount} 件を確認しました。"));
+            return;
+        }
+        var lines = report.Problems.Select(p => $"{p.RelativePath} — " + (p.Kind switch
+        {
+            IntegrityProblemKind.Missing => L.T("見つからない"),
+            IntegrityProblemKind.Changed => L.T("内容が違う"),
+            _ => L.T("読めない")
+        }) + (p.History == null ? "" : L.T("（退避データ）"))).ToList();
+        if (!report.HistoryComplete) lines.Add(L.T("履歴の一部が読めません"));
+        await window.ShowListAsync(L.T("問題が見つかりました"), lines);
     }
 
     private static bool ShowsPending(FolderSession session) =>
@@ -123,11 +160,12 @@ internal static class HomeViews
         var status = session.Status;
         yield return (L.T("ファイルを戻す"), () => RestoreView.Open(window, session), status?.Initialized == true);
         yield return (L.T("履歴"), () => HistoryView.Open(window, session), status?.Initialized == true);
+        yield return (L.T("整合性を確認"), () => window.Run(() => VerifyAsync(window, session)), status?.Initialized == true);
         if (session.PendingCount > 0) yield return (L.T("保留を見る"), () => window.Run(() => ShowPendingAsync(window, session)), true);
         yield return (L.T("コピー先を開く"), () => window.Run(() => { AppModel.OpenDirectory(session.Profile.BackupDirectory); return Task.CompletedTask; }), true);
         yield return (L.T("コピーするファイルを変更"), () => FolderView.Edit(window, session), status?.Mode is BackupMode.Running or BackupMode.Stopped);
         yield return (session.IsRunning ? L.T("一時停止") : L.T("再開"), () => window.Run(() => session.IsRunning ? session.PauseAsync() : session.StartAsync()),
-            status is { Initialized: true, Mode: BackupMode.Running or BackupMode.Stopped });
+            status is { Initialized: true, Mode: BackupMode.Running or BackupMode.Stopped, MassChange: null });
         yield return (L.T("一覧から外す"), () => window.Run(async () =>
         {
             if (!await window.AskAsync(L.F($"{session.Name} を一覧から外しますか？"), L.T("自動コピーをやめます。コピー先のファイル、設定、退避データは削除しません。"), L.T("外す"))) return;
@@ -200,6 +238,10 @@ internal static class HomeViews
         Command(Symbol.Clock, L.T("履歴"), s => { if (s.Status?.Initialized == true) HistoryView.Open(window, s); });
         Command(Symbol.OpenLocal, L.T("コピー先を開く"), s => window.Run(() => { AppModel.OpenDirectory(s.Profile.BackupDirectory); return Task.CompletedTask; }));
         Command(Symbol.Setting, L.T("条件を変更"), s => FolderView.Edit(window, s));
+        // The rest of a folder's actions live in the overflow menu, as in the other layouts.
+        var verify = new AppBarButton { Label = L.T("整合性を確認") };
+        verify.Click += (_, _) => { if ((list.SelectedItem as ListViewItem)?.Tag is FolderSession { Status.Initialized: true } chosen) window.Run(() => VerifyAsync(window, chosen)); };
+        commands.SecondaryCommands.Add(verify);
         var panel = Ui.Stack(12, banner, commands, Ui.Card(list), Footer(window));
         update = () => { updateSummary(); foreach (var row in rows) row(); };
         return Ui.Scroll(panel, 860);
