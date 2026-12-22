@@ -106,7 +106,7 @@ public static class PathSafety
         EnsureNoLinks(path);
         if (!Directory.Exists(path)) throw new SafetyException(L.F($"フォルダーが見つかりません: {path}"));
         if (!OperatingSystem.IsWindows()) return new DirectoryInfo(path).CreationTimeUtc.Ticks.ToString();
-        using var handle = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+        using var handle = CreateFileW(Extended(path), 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
         if (handle.IsInvalid || !GetFileInformationByHandle(handle, out var data))
             throw new Win32Exception(Marshal.GetLastWin32Error());
         return $"{data.VolumeSerialNumber:X8}:{data.FileIndexHigh:X8}{data.FileIndexLow:X8}";
@@ -116,16 +116,24 @@ public static class PathSafety
     {
         EnsureNoLinks(path);
         if (!File.Exists(path) || !OperatingSystem.IsWindows()) return;
-        using var handle = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        using var handle = CreateFileW(Extended(path), 0, 7, IntPtr.Zero, 3, 0, IntPtr.Zero);
         if (handle.IsInvalid || !GetFileInformationByHandle(handle, out var data))
             throw new Win32Exception(Marshal.GetLastWin32Error());
         if (data.NumberOfLinks > 1) throw new SafetyException(L.F($"ハードリンクへの上書きは行いません: {path}"));
     }
 
+    // Direct Win32 calls stop at MAX_PATH without the extended prefix; .NET file APIs add it themselves.
+    private static string Extended(string path)
+    {
+        var full = Path.GetFullPath(path);
+        if (full.Length < 248 || full.StartsWith(@"\\?\", StringComparison.Ordinal)) return full;
+        return full.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + full[2..] : @"\\?\" + full;
+    }
+
     private static bool IsCloudTag(uint tag) => (tag & 0xFFFF0FFF) == 0x9000001A;
     private static uint GetReparseTag(string path)
     {
-        using var handle = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+        using var handle = CreateFileW(Extended(path), 0, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
         if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
         var buffer = new byte[16384];
         if (!DeviceIoControl(handle, 0x000900A8, IntPtr.Zero, 0, buffer, buffer.Length, out _, IntPtr.Zero))
