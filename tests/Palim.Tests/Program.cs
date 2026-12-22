@@ -125,7 +125,7 @@ var tests = new (string Name, Func<Task> Run)[]
         await current.SyncAsync();
         Equal(0L, (await current.PreviewRetentionAsync(catalog.Retention)).CurrentBytes);
     }),
-    ("Copy stages are temporary and startup cleanup is confined to direct stages", async () =>
+    ("Only committed live stages are cleaned and legacy stages survive restart", async () =>
     {
         using var fixture = new Fixture(root);
         fixture.Write("docs/a.txt", "first");
@@ -147,10 +147,10 @@ var tests = new (string Name, Func<Task> Run)[]
             Directory.CreateSymbolicLink(Path.Combine(old.FullName, "link"), fixture.Profile.SourceDirectory);
         }
         fixture.Reopen();
-        False(File.Exists(Path.Combine(old.FullName, "a.txt")));
+        Equal("temporary", File.ReadAllText(Path.Combine(old.FullName, "a.txt")));
         True(Directory.Exists(nested.FullName) && Directory.Exists(other.FullName) && File.Exists(file));
         Equal("second", fixture.ReadSource("docs/a.txt"));
-        if (OperatingSystem.IsWindows()) False(Directory.Exists(old.Parent!.FullName));
+        True(Directory.Exists(old.Parent!.FullName));
     }),
     ("History tracks transitions, tolerates torn lines and restores a verified previous version", async () =>
     {
@@ -203,7 +203,7 @@ var tests = new (string Name, Func<Task> Run)[]
         True(fixture.Engine.GetPreservedPath(update) == null);
         Equal(5, (await fixture.Engine.ReadHistoryAsync(name)).Count);
     }),
-    ("Missing history imports dated recovery files once and refuses unsafe paths", async () =>
+    ("Missing history reads dated recovery files in memory and refuses unsafe paths", async () =>
     {
         using var fixture = new Fixture(root);
         fixture.Write("a.txt", "old");
@@ -229,7 +229,7 @@ var tests = new (string Name, Func<Task> Run)[]
             File.CreateSymbolicLink(path, fixture.Source("a.txt"));
             ThrowsSync(() => fixture.Engine.GetPreservedPath(entry));
         }
-        Equal(2, (await fixture.Engine.ReadHistoryAsync()).Count);
+        Equal(OperatingSystem.IsWindows() ? 2 : 1, (await fixture.Engine.ReadHistoryAsync()).Count);
     }),
     ("Every text shown to the user has an English translation with the same values", () =>
     {
@@ -724,6 +724,10 @@ var tests = new (string Name, Func<Task> Run)[]
         }
         finally { fixture.Engine.Progress -= Hold; held?.Dispose(); }
         Equal("old", fixture.ReadBackup("first.txt"));
+        var stage = Directory.GetDirectories(fixture.Profile.RecoveryDirectory, "copy-stage-*").Single();
+        fixture.Reopen();
+        Equal("new", File.ReadAllText(Path.Combine(stage, "first.txt")));
+        await fixture.Engine.ResumeAsync();
         Equal(1, (await fixture.Engine.SyncAsync()).Copied);
         Equal("new", fixture.ReadBackup("first.txt"));
     }),
@@ -1756,6 +1760,149 @@ var tests = new (string Name, Func<Task> Run)[]
         Equal(1, (await f.Engine.SyncAsync()).Copied);
         Equal("new", f.ReadBackup("x"));
     }),
+    ("SUBST aliases share restore holds and protect recovery descendants", async () =>
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var f = new Fixture(root);
+        var drive = Enumerable.Range('D', 23).Select(c => $"{(char)c}:")
+            .First(d => !Directory.GetLogicalDrives().Contains(d + @"\"));
+        void Subst(string arg)
+        {
+            using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("subst.exe")
+                { UseShellExecute = false, ArgumentList = { drive, arg } })!;
+            process.WaitForExit();
+            Equal(0, process.ExitCode);
+        }
+        Subst(f.Root);
+        try
+        {
+            f.Write("x", "old");
+            await f.Engine.InitializeAsync();
+            var alias = drive + @"\source";
+            var catalog = new FolderCatalog(Path.Combine(f.Root, "app"));
+            catalog.Add(f.Profile);
+            var second = catalog.Propose(alias, Path.Combine(f.Root, "second"), new());
+            catalog.Add(second);
+            using var sibling = new BackupEngine(second);
+            await sibling.InitializeAsync();
+            await sibling.ResumeAsync();
+            await f.Engine.BeginRestoreAsync();
+            await Throws(() => sibling.SyncAsync());
+            var nested = Directory.CreateDirectory(drive + @"\recovery\nested").FullName;
+            True(PathSafety.Within(nested, f.Profile.RecoveryDirectory));
+            ThrowsSync(() => catalog.Propose(nested, Path.Combine(f.Root, "third"), new()));
+        }
+        finally { Subst("/D"); }
+    }),
+    ("Interrupted new restore and racing creation never publish partial bytes", () =>
+    {
+        using var f = new Fixture(root);
+        var source = f.Profile.SourceDirectory;
+        using var broken = new InterruptedStream();
+        ThrowsSync(() => FolderCatalog.PublishMissing(broken, source, "x", "unused"));
+        False(File.Exists(f.Source("x")));
+        Equal(0, FileInventory.Read(source).Files.Count);
+        f.Write("x", "created meanwhile");
+        using var input = new MemoryStream([1, 2, 3]);
+        ThrowsSync(() => FolderCatalog.PublishMissing(input, source, "x", FileInventory.Hash(input)));
+        Equal("created meanwhile", f.ReadSource("x"));
+        return Task.CompletedTask;
+    }),
+    ("Partial restore survives restart and another success until specifically confirmed", async () =>
+    {
+        using var f = new Fixture(root);
+        foreach (var file in new[] { "a", "b", "d" }) f.Write(file, "old");
+        await f.Engine.InitializeAsync();
+        await f.Engine.BeginRestoreAsync();
+        foreach (var file in new[] { "a", "b", "d" }) File.Delete(f.Source(file));
+        var plan = await f.Engine.PrepareRestoreAsync(["a", "b"]);
+        using (File.Open(Path.Combine(f.Profile.StateDirectory, "history.jsonl"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            await Throws(() => f.Engine.ApplyRestoreAsync(plan));
+        Equal("old", f.ReadSource("a"));
+        False(File.Exists(f.Source("b")));
+        f.Reopen();
+        await f.Engine.ApplyRestoreAsync(await f.Engine.PrepareRestoreAsync(["d"]));
+        var pending = f.Engine.Status.PendingRestores.Single();
+        Equal(plan.Id, pending.PlanId);
+        Equal(1, pending.Applied);
+        Equal(2, pending.Total);
+        await Throws(() => f.Engine.ConfirmPartialRestoreAsync(pending with { Applied = 0 }));
+        await Throws(() => f.Engine.CompleteRestoreAsync());
+        await Throws(() => f.Engine.PreserveDestinationAndReconcileAsync());
+        Equal(BackupMode.Restoring, f.Engine.Status.Mode);
+        await f.Engine.ConfirmPartialRestoreAsync(pending);
+        await f.Engine.CompleteRestoreAsync();
+    }),
+    ("Takeover respects sibling restore and leaves durable hold on failure after publication", async () =>
+    {
+        var (catalog, source, backup, _) = TakeoverFolders(root);
+        var p = catalog.Propose(source, backup + "2", new());
+        catalog.Add(p);
+        File.WriteAllText(Path.Combine(source, "existing"), "same");
+        File.WriteAllText(Path.Combine(backup, "missing"), "safe");
+        var plan = await catalog.PreviewTakeoverAsync(source, backup, new());
+        await using (var session = new FolderSession(catalog, p))
+        {
+            await session.Engine.InitializeAsync();
+            await session.BeginRestoreAsync();
+            await Throws(() => catalog.ApplyTakeoverAsync(plan, true));
+            False(File.Exists(Path.Combine(source, "missing")));
+            await session.Engine.CompleteRestoreAsync();
+            Directory.CreateDirectory(Path.Combine(plan.Profile.StateDirectory, "history.jsonl"));
+            await Throws(() => catalog.ApplyTakeoverAsync(plan, true));
+            Equal("safe", File.ReadAllText(Path.Combine(source, "missing")));
+        }
+        catalog = new FolderCatalog(catalog.AppDirectory);
+        await using var reopened = new FolderSession(catalog, p);
+        await reopened.Engine.ResumeAsync();
+        await Throws(() => reopened.Engine.SyncAsync());
+        False(File.Exists(Path.Combine(p.BackupDirectory, "missing")));
+        catalog.ConfirmPartialTakeover(catalog.PendingTakeovers.Single());
+        Equal(1, (await reopened.Engine.SyncAsync()).Copied);
+    }),
+    ("Removing a restoring folder is refused even after session disposal", async () =>
+    {
+        using var f = new Fixture(root);
+        var catalog = new FolderCatalog(Path.Combine(f.Root, "app"));
+        catalog.Add(f.Profile);
+        f.Write("x", "old");
+        await f.Engine.InitializeAsync();
+        await f.Engine.BeginRestoreAsync();
+        ThrowsSync(() => catalog.EnsureCanRemove(f.Profile.Id));
+        f.Engine.Dispose();
+        ThrowsSync(() => catalog.Remove(f.Profile.Id));
+        ThrowsSync(() => catalog.Remove(f.Profile.Id, forget: true));
+        Equal(f.Profile.Id, catalog.Folders.Single().Id);
+    }),
+    ("Excluded records do not dilute mass changes", async () =>
+    {
+        using var f = new Fixture(root);
+        for (var i = 0; i < 200; i++) f.Write(i + (i < 50 ? ".txt" : ".skip"), "old");
+        await f.Engine.InitializeAsync();
+        f.Configure(new() { Mode = FilterMode.Exclude, Extensions = [".skip"] });
+        await f.Engine.ResumeAsync();
+        for (var i = 0; i < 50; i++) f.Write(i + ".txt", "new");
+        await Throws(() => f.Engine.SyncAsync());
+        Equal(50, f.Engine.Status.MassChange!.Tracked);
+        Equal("old", f.ReadBackup("0.txt"));
+    }),
+    ("Read-only MCP history, read and diff leave missing journal absent", async () =>
+    {
+        using var f = new Fixture(root);
+        var catalog = new FolderCatalog(Path.Combine(f.Root, "app"));
+        catalog.Add(f.Profile);
+        f.Write("x.txt", "old");
+        await f.Engine.InitializeAsync();
+        var version = (await f.Engine.ReadHistoryAsync()).Single().PreservedPath;
+        f.Engine.Dispose();
+        var journal = Path.Combine(f.Profile.StateDirectory, "history.jsonl");
+        File.Delete(journal);
+        foreach (var name in new[] { "history", "read", "diff" })
+        {
+            await new BackupCommand(name, f.Profile.Id, version, Mcp: true).RunAsync(catalog);
+            False(File.Exists(journal));
+        }
+    }),
     ("Previously deleted files do not dilute mass changes", async () =>
     {
         using var f = new Fixture(root);
@@ -1800,8 +1947,15 @@ var tests = new (string Name, Func<Task> Run)[]
             Equal(1, (await f.Engine.SyncAsync()).Copied);
         True(messages.Count >= 2);
         f.Reopen();
+        var folder = Directory.GetDirectories(f.Profile.RecoveryDirectory, "backup-before-update-*").Single();
+        File.Delete(Path.Combine(folder, "x"));
+        var report = await f.Engine.VerifyIntegrityAsync();
+        False(report.HistoryComplete);
+        Equal(1, report.MissingCount);
         await f.Engine.ResumeAsync();
         Equal(0, (await f.Engine.SyncAsync()).Copied);
+        True((await f.Engine.VerifyIntegrityAsync()).HistoryComplete);
+        Equal(1, (await f.Engine.VerifyIntegrityAsync()).MissingCount);
     }),
     ("Local snapshot and history restore offline and Restored points to the previous source", async () =>
     {
@@ -2080,4 +2234,13 @@ static class Native
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool CreateHardLinkW(string newFile, string existingFile, IntPtr security);
+}
+
+sealed class InterruptedStream : MemoryStream
+{
+    public override void CopyTo(Stream destination, int bufferSize)
+    {
+        destination.WriteByte(42);
+        throw new IOException("Interrupted");
+    }
 }

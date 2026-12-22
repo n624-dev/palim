@@ -120,9 +120,17 @@ public sealed partial class FolderCatalog
     {
         var profile = data.Folders.FirstOrDefault(p => p.Id == id);
         if (profile == null) return;
+        EnsureCanRemove(id);
         data.Folders.Remove(profile);
         if (!forget) data.Removed.Add(profile);
         Save();
+    }
+
+    public void EnsureCanRemove(string id)
+    {
+        var profile = data.Folders.FirstOrDefault(p => p.Id == id);
+        if (profile != null && BackupEngine.SavedRestore(profile))
+            throw new SafetyException(L.T("復元を終了してから一覧から外してください。"));
     }
 
     private static bool Same(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);

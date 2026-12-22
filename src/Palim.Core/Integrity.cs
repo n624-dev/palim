@@ -28,7 +28,7 @@ public sealed partial class BackupEngine
     {
         // Never create a journal or use freshly imported hashes as verification evidence.
         var history = new List<HistoryEntry>();
-        var complete = true;
+        var complete = state.PendingHistory.Count == 0;
         try
         {
             PathSafety.EnsureSingleLinkForWrite(JournalPath);
@@ -40,6 +40,9 @@ public sealed partial class BackupEngine
             }
         }
         catch (Exception error) when (IsReadError(error)) { complete = false; }
+
+        foreach (var entry in state.PendingHistory)
+            if (entry.PreservedPath != null && !history.Contains(entry)) history.Add(entry);
 
         var problems = new List<IntegrityProblem>();
         var destinations = state.Files.Values.Count(record => record.BackupHash != null);

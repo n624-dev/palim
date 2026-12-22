@@ -67,11 +67,7 @@ public sealed partial class BackupEngine : IDisposable
             // Launching the application must not restart a previously running backup.
             if (state.Mode == BackupMode.Running) { state.Mode = BackupMode.Stopped; if (maintenance) Save(); }
             UpdateStatus();
-            if (maintenance)
-            {
-                PurgeCopyStages();
-                CheckRetention(default);
-            }
+            if (maintenance) CheckRetention(default);
             RegisterSource();
         }
         catch { processLock.Dispose(); throw; }
@@ -239,6 +235,7 @@ public sealed partial class BackupEngine : IDisposable
                     CheckNewDestination(file, held);
             CheckMassChanges(inventory, held);
             EnsureJournal(token);
+            RetryHistory(token);
             var changes = new List<FileChange>();
             var copied = 0;
             var pending = inventory.Files.Values.Count(f => !held.Contains(f.RelativePath)
@@ -260,19 +257,15 @@ public sealed partial class BackupEngine : IDisposable
                     if (FileInventory.TryCapture(profile.SourceDirectory, file.RelativePath, stage, file.Hash, held) == null
                         || !WriteVerified(PathSafety.Resolve(stage, file.RelativePath), profile.BackupDirectory,
                             existing, file.Hash, "backup-before-update", file.RelativePath, out var previous, held, record))
-                    {
-                        RemoveStage(stage);
                         continue;
-                    }
-                    RemoveStage(stage);
                     copied++;
                     changes.Add(new FileChange(file.RelativePath, existing == null ? "新規コピー" : "更新", file.Hash, existing));
                     record.LastCopiedUtc = DateTimeOffset.UtcNow;
                     hashes.ConfirmSource(file.RelativePath, record);
                     state.Files[file.RelativePath] = record;
-                    Save(); // Each completed file is committed; a crash cannot silently skip an update.
                     RecordScan(file.RelativePath, existing == null ? HistoryKind.Added : HistoryKind.Updated,
-                        file.Hash, file.Length, previous, existing);
+                        file.Hash, file.Length, previous, existing, commit: true);
+                    RemoveCommittedStage(stage, file.RelativePath, file.Hash);
                     continue;
                 }
                 if (record == null || record.DeletedFromSourceUtc != null)
@@ -400,6 +393,9 @@ public sealed partial class BackupEngine : IDisposable
             var receipt = new RestoreReceipt { Plan = plan, OriginalDirectory = originals };
             var receiptPath = Path.Combine(originals, ".msys-backup-restore-receipt.json");
             JsonFiles.Write(receiptPath, receipt);
+            var pending = new PendingRestore(plan.Id, receiptPath, 0, plan.Items.Count);
+            state.PendingRestores.Add(pending);
+            Save(); // A crash anywhere after this point requires explicit review.
             try
             {
                 foreach (var item in plan.Items)
@@ -412,6 +408,7 @@ public sealed partial class BackupEngine : IDisposable
                         profile.SourceDirectory, item.OriginalHash,
                         item.StagedHash, "source-write-rollback", item.RelativePath, out var previous);
                     receipt.Applied.Add(item.RelativePath);
+                    state.PendingRestores[^1] = pending = pending with { Applied = receipt.Applied.Count };
                     JsonFiles.Write(receiptPath, receipt);
                     Record(item.RelativePath, HistoryKind.Restored, item.StagedHash, length,
                         item.OriginalHash == null ? null : PathSafety.Resolve(originals, item.RelativePath), item.OriginalHash);
@@ -432,8 +429,8 @@ public sealed partial class BackupEngine : IDisposable
                 receipt.Completed = true;
                 JsonFiles.Write(receiptPath, receipt);
                 state.Notice = L.F($"復元前の内容を退避しています: {originals}。復元モードは継続中です。");
-                Save();
                 Log(L.F($"復元を適用しました: {receipt.Applied.Count} 件。退避先: {originals}"));
+                ClearPendingRestore(pending);
                 return receipt;
             }
             catch (Exception error)
@@ -448,12 +445,38 @@ public sealed partial class BackupEngine : IDisposable
         finally { gate.Release(); }
     }
 
+    // Confirm exactly the attempt and progress shown to the user. A plan can be retried.
+    public async Task ConfirmPartialRestoreAsync(PendingRestore reviewed, CancellationToken token = default)
+    {
+        await gate.WaitAsync(token);
+        try
+        {
+            RequireRestoreMode();
+            ClearPendingRestore(reviewed);
+        }
+        finally { gate.Release(); }
+    }
+
+    private void ClearPendingRestore(PendingRestore reviewed)
+    {
+        if (!state.PendingRestores.Remove(reviewed)) throw new SafetyException(L.T("復元の状態を再確認してください。"));
+        try { Save(); }
+        catch { state.PendingRestores.Add(reviewed); throw; }
+    }
+
+    private void RequireReviewedRestores()
+    {
+        if (state.PendingRestores.Count != 0)
+            throw new SafetyException(L.T("途中で停止した復元の結果を確認してください。"));
+    }
+
     public async Task CompleteRestoreAsync(CancellationToken token = default)
     {
         await gate.WaitAsync(token);
         try
         {
             RequireRestoreMode();
+            RequireReviewedRestores();
             ValidateRoots(true);
             ValidateDestination(false);
             state.Mode = BackupMode.Stopped;
@@ -470,6 +493,7 @@ public sealed partial class BackupEngine : IDisposable
         await gate.WaitAsync(token);
         try
         {
+            RequireReviewedRestores();
             if (state.Mode == BackupMode.Running) throw new SafetyException(L.T("自動コピーを停止してください。"));
             ValidateRoots(true);
             EnsureJournal(token);
@@ -604,6 +628,11 @@ public sealed partial class BackupEngine : IDisposable
             if (held == null) Directory.CreateDirectory(Path.GetDirectoryName(destination)!); // Restore may recreate missing folders.
             PathSafety.EnsureSingleLinkForWrite(destination);
             if (File.Exists(destination) != existed) throw new SafetyException(L.F($"確認後にコピー先が変わりました: {relative}"));
+            if (!existed && held == null)
+            {
+                FolderCatalog.PublishMissing(input, destinationRoot, relative, newHash);
+                return true;
+            }
             stream = new FileStream(destination, existed ? FileMode.Open : FileMode.CreateNew,
                 FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.WriteThrough);
         }
@@ -654,6 +683,7 @@ public sealed partial class BackupEngine : IDisposable
     private void UpdateStatus() => Volatile.Write(ref status, new BackupStatus(state.Initialized, state.Mode,
         state.Files.Count, state.Files.Values.Count(f => f.DeletedFromSourceUtc != null), state.LastScanUtc, state.Notice)
     {
+        PendingRestores = state.PendingRestores.ToArray(),
         MassChange = state.MassChange,
         PendingFiles = state.PendingFiles.AsReadOnly(),
         LastSuccessfulScanUtc = state.LastSuccessfulScanUtc

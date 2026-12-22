@@ -48,12 +48,42 @@ public sealed partial class BackupEngine
     }
 
     private void RecordScan(string relative, HistoryKind kind, string? hash, long length,
-        string? preserved = null, string? preservedHash = null)
+        string? preserved = null, string? preservedHash = null, bool commit = false)
     {
-        try { Record(relative, kind, hash, length, preserved, preservedHash); }
+        var entry = NewEntry(relative, kind, hash, length, preserved, preservedHash);
+        state.PendingHistory.Add(entry);
+        if (commit) Save(); // Commit the destination and its journal obligation together.
+        TryAppend(entry);
+    }
+
+    private void RetryHistory(CancellationToken token)
+    {
+        if (state.PendingHistory.Count == 0) return;
+        try
+        {
+            // A crash after flush but before saving state must not duplicate a row.
+            var written = ReadJournal(token).OfType<HistoryEntry>().ToHashSet();
+            state.PendingHistory.RemoveAll(written.Contains);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return; }
+        foreach (var entry in state.PendingHistory.ToArray())
+        {
+            token.ThrowIfCancellationRequested();
+            TryAppend(entry);
+        }
+        Save();
+    }
+
+    private void TryAppend(HistoryEntry entry)
+    {
+        try
+        {
+            AppendHistory(entry);
+            state.PendingHistory.Remove(entry);
+        }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
         {
-            Log(L.F($"履歴を記録できませんでした: {relative} ({error.Message})"));
+            Log(L.F($"履歴を記録できませんでした: {entry.RelativePath} ({error.Message})"));
         }
     }
 }

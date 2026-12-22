@@ -25,8 +25,9 @@ public sealed partial class BackupEngine
         await gate.WaitAsync(token);
         try
         {
-            EnsureJournal(token);
-            var entries = ReadJournal(token).OfType<HistoryEntry>()
+            PathSafety.EnsureSingleLinkForWrite(JournalPath);
+            var history = File.Exists(JournalPath) ? ReadJournal(token).OfType<HistoryEntry>() : ImportHistory(token);
+            var entries = history
                 .Where(e => relativePath == null || SamePath(e.RelativePath, relativePath)).ToList();
             entries.Reverse();
             return entries.OrderByDescending(e => e.TimeUtc).ToArray();
@@ -80,8 +81,22 @@ public sealed partial class BackupEngine
     private void Record(string relative, HistoryKind kind, string? hash, long length,
         string? preserved = null, string? preservedHash = null)
     {
-        var entry = new HistoryEntry(DateTimeOffset.UtcNow, relative, kind, hash, length,
+        var entry = NewEntry(relative, kind, hash, length, preserved, preservedHash);
+        try { AppendHistory(entry); }
+        catch
+        {
+            state.PendingHistory.Add(entry);
+            throw;
+        }
+    }
+
+    private HistoryEntry NewEntry(string relative, HistoryKind kind, string? hash, long length,
+        string? preserved, string? preservedHash) =>
+        new(DateTimeOffset.UtcNow, relative, kind, hash, length,
             preserved == null ? null : Path.GetRelativePath(profile.RecoveryDirectory, preserved), preservedHash);
+
+    private void AppendHistory(HistoryEntry entry)
+    {
         PathSafety.EnsureSingleLinkForWrite(JournalPath);
         using var stream = new FileStream(JournalPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
         if (stream.Length > 0)
@@ -174,19 +189,25 @@ public sealed partial class BackupEngine
                 yield return path;
     }
 
-    private void PurgeCopyStages()
+    // A stage left by another run may be the last copy. Only remove our own
+    // verified file after committing its destination hash. Never recurse here.
+    private void RemoveCommittedStage(string stage, string relative, string hash)
     {
         try
         {
-            if (!Directory.Exists(profile.RecoveryDirectory)) return;
-            foreach (var folder in Directory.EnumerateDirectories(profile.RecoveryDirectory))
-                if (IsCopyStage(folder))
-                    RemoveStage(folder);
+            if (!IsCopyStage(stage)) return;
+            var path = PathSafety.Resolve(stage, relative);
+            PathSafety.EnsureSingleLinkForWrite(path);
+            if (FileInventory.HashIfExists(path) != hash
+                || FileInventory.HashIfExists(PathSafety.Resolve(profile.BackupDirectory, relative)) != hash) return;
+            File.Delete(path);
+            var root = PathSafety.Normalize(stage);
+            for (var dir = Path.GetDirectoryName(path); dir != null && dir.Length >= root.Length; dir = Path.GetDirectoryName(dir))
+                Directory.Delete(dir);
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { }
     }
 
-    // A locked file or link can leave a stage behind. Retry on the next launch.
     private static void RemoveStage(string folder)
     {
         try

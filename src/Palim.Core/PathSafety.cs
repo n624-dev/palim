@@ -20,8 +20,49 @@ public static class PathSafety
     {
         var inner = ExpandMappedDrive(Normalize(child));
         var outer = ExpandMappedDrive(Normalize(parent));
-        return string.Equals(inner, outer, StringComparison.OrdinalIgnoreCase)
-            || inner.StartsWith(Path.TrimEndingDirectorySeparator(outer) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        if (ContainsPath(inner, outer)) return true;
+        if (!OperatingSystem.IsWindows()) return false;
+
+        // A SUBST root can itself lie below the parent. Resolve the deepest
+        // existing directory, keeping any suffix that has yet to be created.
+        if (ContainsPath(PhysicalPath(child), PhysicalPath(parent))) return true;
+        if (!Directory.Exists(parent)) return false;
+        var identity = WindowsIdentity(parent);
+        for (string? path = Normalize(child); path != null; path = Path.GetDirectoryName(path))
+            if (Directory.Exists(path) && WindowsIdentity(path) == identity) return true;
+        return false;
+    }
+
+    private static bool ContainsPath(string inner, string outer) =>
+        inner.Equals(outer, StringComparison.OrdinalIgnoreCase)
+        || inner.StartsWith(Path.EndsInDirectorySeparator(outer) ? outer : outer + Path.DirectorySeparatorChar,
+            StringComparison.OrdinalIgnoreCase);
+
+    private static string PhysicalPath(string path)
+    {
+        var full = Normalize(path);
+        for (string? dir = full; dir != null; dir = Path.GetDirectoryName(dir))
+        {
+            if (!Directory.Exists(dir)) continue;
+            using var handle = CreateFileW(Extended(dir), 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+            if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+            var buffer = new char[512];
+            var length = GetFinalPathNameByHandleW(handle, buffer, buffer.Length, 0);
+            if (length >= buffer.Length)
+            {
+                buffer = new char[length + 1];
+                length = GetFinalPathNameByHandleW(handle, buffer, buffer.Length, 0);
+            }
+            if (length == 0 || length >= buffer.Length)
+            {
+                // SMB servers may not support normalized names. Compare ancestor IDs below.
+                if (ExpandMappedDrive(dir).StartsWith(@"\\", StringComparison.Ordinal)) return full;
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            return Path.TrimEndingDirectorySeparator(Path.Combine(new string(buffer, 0, (int)length),
+                full[dir.Length..].TrimStart(Path.DirectorySeparatorChar)));
+        }
+        return full;
     }
 
     // Z:\folder and \\server\share\folder can be the same place, so overlap checks compare the latter.
@@ -118,6 +159,11 @@ public static class PathSafety
         EnsureNoLinks(path);
         if (!Directory.Exists(path)) throw new SafetyException(L.F($"フォルダーが見つかりません: {path}"));
         if (!OperatingSystem.IsWindows()) return new DirectoryInfo(path).CreationTimeUtc.Ticks.ToString();
+        return WindowsIdentity(path);
+    }
+
+    private static string WindowsIdentity(string path)
+    {
         using var handle = CreateFileW(Extended(path), 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
         if (handle.IsInvalid || !GetFileInformationByHandle(handle, out var data))
             throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -163,6 +209,8 @@ public static class PathSafety
     [DllImport("mpr.dll", CharSet = CharSet.Unicode)]
     private static extern int WNetGetConnectionW(string localName, [Out] char[] remoteName, ref int length);
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, [Out] char[] path, int length, uint flags);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
     [DllImport("kernel32.dll", SetLastError = true)]

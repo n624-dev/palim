@@ -30,8 +30,55 @@ public sealed class TakeoverPreview
     }
 }
 
+public sealed record PendingTakeover(string Id, string SourceDirectory, string BackupDirectory, string SourceIdentity);
+
 public sealed partial class FolderCatalog
 {
+    // The new profile is not registered until after Claim. Keep its hold
+    // independently of folders.json so existing sessions also see a crash.
+    private string HoldPath(string id) => Path.Combine(AppDirectory, $"takeover-{id}.json");
+
+    public IReadOnlyList<PendingTakeover> PendingTakeovers
+    {
+        get
+        {
+            PathSafety.EnsureNoLinks(AppDirectory);
+            if (!Directory.Exists(AppDirectory)) return [];
+            var holds = new List<PendingTakeover>();
+            foreach (var file in Directory.EnumerateFiles(AppDirectory, "takeover-*.json"))
+            {
+                PathSafety.EnsureSingleLinkForWrite(file);
+                var hold = JsonFiles.Read<PendingTakeover>(file);
+                if (!Guid.TryParseExact(hold.Id, "N", out _) || file != HoldPath(hold.Id)) throw Changed();
+                holds.Add(hold);
+            }
+            return holds;
+        }
+    }
+
+    internal bool HasPendingTakeover(BackupProfile profile) => PendingTakeovers.Any(hold =>
+        Same(hold.SourceDirectory, profile.SourceDirectory)
+        || hold.SourceIdentity == PathSafety.DirectoryIdentity(profile.SourceDirectory));
+
+    public void ConfirmPartialTakeover(PendingTakeover reviewed)
+    {
+        if (!PendingTakeovers.Contains(reviewed)) throw Changed();
+        // A live takeover still owns its private engine. Only failed attempts
+        // can be acknowledged, even from another catalog instance.
+        var path = Path.Combine(AppDirectory, "profiles", reviewed.Id, "state", "application.lock");
+        PathSafety.EnsureSingleLinkForWrite(path);
+        using var guard = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        ReleaseTakeover(reviewed);
+    }
+
+    private void ReleaseTakeover(PendingTakeover hold)
+    {
+        var file = HoldPath(hold.Id);
+        PathSafety.EnsureSingleLinkForWrite(file);
+        if (JsonFiles.Read<PendingTakeover>(file) != hold) throw Changed();
+        File.Delete(file);
+    }
+
     private const string StagePrefix = ".msys-backup-takeover-";
 
     // A crash before a same-volume rename may leave an unpublished file. Never copy or delete it.
@@ -112,27 +159,43 @@ public sealed partial class FolderCatalog
         if (preview.Catalog != this) throw Changed();
         if (!restoreFiles && (preview.ToRestore.Count != 0 || preview.Conflicts.Count != 0))
             throw new SafetyException(L.T("復元せずに引き継ぐには、コピー先の全ファイルが作業元と一致する必要があります。"));
+        using var engine = new BackupEngine(profile, this, maintenance: false);
+        using var lease = await engine.LockSourceAsync(token);
+        var hold = new PendingTakeover(profile.Id, profile.SourceDirectory, profile.BackupDirectory, preview.NewOwner.SourceIdentity);
         var adopted = await Task.Run(() =>
         {
             CheckRegistration(preview);
             CheckPreview(preview, token, false);
+            if (preview.ToRestore.Count > 0)
+            {
+                var path = HoldPath(hold.Id);
+                PathSafety.EnsureNoLinks(path);
+                var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                JsonFiles.Write(temporary, hold);
+                File.Move(temporary, path);
+            }
             foreach (var relative in preview.ToRestore)
             {
                 token.ThrowIfCancellationRequested();
                 RestoreMissing(profile, preview.Inventory.Files[relative]);
             }
             if (preview.Conflicts.Count != 0) return false;
-            using var engine = new BackupEngine(profile);
             engine.PrepareTakeover(preview, token);
             CheckPreview(preview, token, true);
             Claim(preview, token);
             return true;
         }, token);
+        if (adopted)
+        {
+            var updated = data with { Folders = [.. Folders, profile] };
+            Save(updated);
+            data = updated;
+            RefreshProfiles();
+        }
+        // All confirmed files were restored, even if previewed conflicts
+        // prevented registration. Exceptions leave the hold in place.
+        if (preview.ToRestore.Count > 0) ReleaseTakeover(hold);
         if (!adopted) return null;
-        var updated = data with { Folders = [.. Folders, profile] };
-        Save(updated);
-        data = updated;
-        profiles = [.. updated.Folders, .. updated.Removed];
         return profile;
     }
 
@@ -168,15 +231,21 @@ public sealed partial class FolderCatalog
         var path = PathSafety.Resolve(profile.BackupDirectory, file.RelativePath);
         PathSafety.EnsureSingleLinkForWrite(path);
         using var input = FileInventory.OpenStable(path);
-        var stage = Path.Combine(profile.SourceDirectory, $"{StagePrefix}{Guid.NewGuid():N}.tmp");
+        PublishMissing(input, profile.SourceDirectory, file.RelativePath, file.Hash);
+    }
+
+    // Keep interrupted writes under the reserved name skipped by FileInventory.
+    internal static void PublishMissing(Stream input, string root, string relative, string expectedHash)
+    {
+        var stage = Path.Combine(root, $"{StagePrefix}{Guid.NewGuid():N}.tmp");
         using (var output = new FileStream(stage, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
         {
             input.CopyTo(output);
             output.Flush(true);
-            if (FileInventory.Hash(output) != file.Hash) throw Changed();
+            if (FileInventory.Hash(output) != expectedHash) throw new SafetyException(L.T("コピー後の照合に失敗しました。"));
         }
         PathSafety.EnsureSingleLinkForWrite(stage);
-        File.Move(stage, PathSafety.Resolve(profile.SourceDirectory, file.RelativePath));
+        File.Move(stage, PathSafety.Resolve(root, relative), overwrite: false);
     }
 
     private void Claim(TakeoverPreview preview, CancellationToken token)

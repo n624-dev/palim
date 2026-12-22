@@ -50,8 +50,12 @@ public sealed class BackupState
     public string? Notice { get; set; }
     public Dictionary<string, FileRecord> Files { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public List<string> Directories { get; set; } = [];
+    public List<HistoryEntry> PendingHistory { get; set; } = [];
+    public List<PendingRestore> PendingRestores { get; set; } = [];
     public HashSet<string> PurgedRecoveryFolders { get; set; } = [];
 }
+
+public sealed record PendingRestore(string PlanId, string ReceiptPath, int Applied, int Total);
 
 public sealed record PendingFile(string RelativePath, string Reason, DateTimeOffset SinceUtc);
 public sealed record BackupStatus(bool Initialized, BackupMode Mode, int TrackedFiles,
@@ -60,6 +64,7 @@ public sealed record BackupStatus(bool Initialized, BackupMode Mode, int Tracked
     public DateTimeOffset? LastSuccessfulScanUtc { get; init; }
     public IReadOnlyList<PendingFile> PendingFiles { get; init; } = [];
     public MassChangeHold? MassChange { get; init; }
+    public IReadOnlyList<PendingRestore> PendingRestores { get; init; } = [];
     public int PendingCount => PendingFiles.Count;
 }
 public sealed record BackupOwner(string ProfileId, string SourceIdentity, string BackupIdentity);

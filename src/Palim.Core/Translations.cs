@@ -4,6 +4,9 @@ public static class Translations
 {
     public static readonly IReadOnlyDictionary<string, string> English = new Dictionary<string, string>(StringComparer.Ordinal)
     {
+        ["復元を終了してから一覧から外してください。"] = "Finish restoring before removing this folder from the list.",
+        ["復元の状態を再確認してください。"] = "Check the restore status again.",
+        ["途中で停止した復元の結果を確認してください。"] = "Review the interrupted restore before continuing.",
         ["同じ作業元を復元中のため、コピーを保留しています。"] = "Copying is on hold while another backup restores this source.",
         ["履歴を記録できませんでした: {0} ({1})"] = "Could not record history for {0} ({1})",
         ["復元を適用しましたが、復元モードを終了できませんでした: {0}"] = "The restore was applied, but restore mode could not be closed: {0}",

@@ -22,12 +22,12 @@ public sealed partial class BackupEngine
         PathSafety.Within(profile.SourceDirectory, other.SourceDirectory)
         && PathSafety.Within(other.SourceDirectory, profile.SourceDirectory);
 
-    private sealed class SourceLease(SemaphoreSlim semaphore) : IDisposable
+    internal sealed class SourceLease(SemaphoreSlim semaphore) : IDisposable
     {
         public void Dispose() => semaphore.Release();
     }
 
-    private async Task<SourceLease> LockSourceAsync(CancellationToken token, bool copying = true)
+    internal async Task<SourceLease> LockSourceAsync(CancellationToken token, bool copying = true)
     {
         await sourceGate.WaitAsync(token);
         var lease = new SourceLease(sourceGate);
@@ -41,6 +41,7 @@ public sealed partial class BackupEngine
 
     private bool IsRestoringElsewhere()
     {
+        if (catalog?.HasPendingTakeover(profile) == true) return true;
         BackupEngine[] siblings;
         lock (openEngines)
             siblings = openEngines.Where(e => e != this && e.sourceGate == sourceGate).ToArray();
@@ -50,15 +51,18 @@ public sealed partial class BackupEngine
         foreach (var other in catalog?.Profiles ?? [])
         {
             if (other.Id == profile.Id || siblings.Any(e => e.profile.Id == other.Id) || !SharesSource(other)) continue;
-            var path = Path.Combine(other.StateDirectory, "state.json");
-            PathSafety.EnsureNoLinks(path);
-            try
-            {
-                if (JsonFiles.Read<BackupState>(path).Mode == BackupMode.Restoring) return true;
-            }
-            catch (FileNotFoundException) { }
-            catch (DirectoryNotFoundException) { }
+            if (SavedRestore(other)) return true;
         }
+        return false;
+    }
+
+    internal static bool SavedRestore(BackupProfile other)
+    {
+        var path = Path.Combine(other.StateDirectory, "state.json");
+        PathSafety.EnsureNoLinks(path);
+        try { return JsonFiles.Read<BackupState>(path).Mode == BackupMode.Restoring; }
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
         return false;
     }
 }
