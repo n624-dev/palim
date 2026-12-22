@@ -9,7 +9,11 @@ public enum HistoryKind { Added, Updated, DeletedAtSource, Restored, Reconciled 
 // Hash and Length describe the resulting version (the retained copy for a deletion).
 // Imported rows describe the preserved file itself, since the outcome is unknown.
 public sealed record HistoryEntry(DateTimeOffset TimeUtc, string RelativePath, HistoryKind Kind,
-    string? Hash, long Length, string? PreservedPath, string? PreservedHash);
+    string? Hash, long Length, string? PreservedPath, string? PreservedHash)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool PreservesPreviousVersion => PreservedPath != null && Kind is HistoryKind.Updated or HistoryKind.Restored;
+}
 
 public sealed partial class BackupEngine
 {
@@ -176,7 +180,7 @@ public sealed partial class BackupEngine
         {
             if (!Directory.Exists(profile.RecoveryDirectory)) return;
             foreach (var folder in Directory.EnumerateDirectories(profile.RecoveryDirectory))
-                if (Path.GetFileName(folder).StartsWith("copy-stage-", StringComparison.Ordinal))
+                if (IsCopyStage(folder))
                     RemoveStage(folder);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }

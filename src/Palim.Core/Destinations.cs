@@ -32,6 +32,7 @@ public sealed partial class FolderCatalog
     {
         PathSafety.Validate(profile);
         ValidateSnapshotLocation(profile, profiles);
+        CheckRecoveryRoots(profile);
         var source = profile.SourceDirectory;
         var destination = profile.BackupDirectory;
         static bool Overlaps(string a, string b) => PathSafety.Within(a, b) || PathSafety.Within(b, a);

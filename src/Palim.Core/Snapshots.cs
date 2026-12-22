@@ -6,7 +6,7 @@ public sealed record FolderSnapshot(string Id, DateTimeOffset CreatedUtc, IReadO
 
 public sealed partial class FolderCatalog
 {
-    internal static void ValidateSnapshotLocation(BackupProfile profile, IReadOnlyList<BackupProfile> others)
+    internal static void ValidateSnapshotLocation(BackupProfile profile, IReadOnlyList<BackupProfile> others, bool local = false)
     {
         static string[] Roots(BackupProfile p) =>
             [p.SourceDirectory, p.BackupDirectory, p.StateDirectory, p.RecoveryDirectory];
@@ -14,7 +14,7 @@ public sealed partial class FolderCatalog
         var roots = Roots(profile);
         if (profile.SnapshotLocation is string location)
         {
-            PathSafety.ValidateRoots([.. roots, location]);
+            PathSafety.ValidateRoots([.. roots, location], local ? PathSafety.Normalize(profile.BackupDirectory) : null);
             if (File.Exists(location)) throw SnapshotStore.Invalid();
         }
         var store = SnapshotStore.DirectoryFor(profile);
@@ -55,7 +55,7 @@ public sealed partial class BackupEngine
 
     private SnapshotStore OpenSnapshots()
     {
-        FolderCatalog.ValidateSnapshotLocation(profile, catalog?.Profiles ?? []);
+        FolderCatalog.ValidateSnapshotLocation(profile, catalog?.Profiles ?? [], local: true);
         return new SnapshotStore(profile);
     }
 

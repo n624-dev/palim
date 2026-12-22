@@ -22,7 +22,8 @@ public sealed partial class BackupEngine : IDisposable
 
     internal BackupEngine(BackupProfile profile, FolderCatalog? catalog, bool maintenance = true)
     {
-        PathSafety.Validate(profile);
+        var offline = !Directory.Exists(profile.BackupDirectory);
+        PathSafety.Validate(profile, offline);
         this.profile = profile;
         this.catalog = catalog;
         Directory.CreateDirectory(profile.StateDirectory);
@@ -52,6 +53,7 @@ public sealed partial class BackupEngine : IDisposable
             {
                 try { PathSafety.Resolve(profile.SourceDirectory, relative); }
                 catch (Exception error) when (held.Record(relative, error)) { }
+                if (offline) continue;
                 try { PathSafety.Resolve(profile.BackupDirectory, relative); }
                 catch (Exception error) when (held.Record(relative, error)) { }
             }
@@ -70,6 +72,7 @@ public sealed partial class BackupEngine : IDisposable
                 PurgeCopyStages();
                 CheckRetention(default);
             }
+            RegisterSource();
         }
         catch { processLock.Dispose(); throw; }
     }
@@ -107,6 +110,7 @@ public sealed partial class BackupEngine : IDisposable
         await gate.WaitAsync(token);
         try
         {
+            using var lease = await LockSourceAsync(token);
             if (state.Initialized) throw new SafetyException(L.T("初回コピーは完了しています。"));
             ValidateRoots(false);
             Progress?.Invoke(new CopyProgress(0, 0, null));
@@ -163,7 +167,7 @@ public sealed partial class BackupEngine : IDisposable
                 if (held.Contains(file.RelativePath) || !TryDestinationHash(file.RelativePath, held, out var existing)) continue;
                 if (existing != file.Hash && !WriteVerified(PathSafety.Resolve(checkpoint, file.RelativePath),
                     profile.BackupDirectory, null, file.Hash, "initial-copy", file.RelativePath, out _, held)) continue;
-                Record(file.RelativePath, HistoryKind.Added, file.Hash, file.Length,
+                RecordScan(file.RelativePath, HistoryKind.Added, file.Hash, file.Length,
                     PathSafety.Resolve(checkpoint, file.RelativePath), file.Hash);
                 state.Files[file.RelativePath] = new FileRecord
                 {
@@ -219,6 +223,7 @@ public sealed partial class BackupEngine : IDisposable
         await gate.WaitAsync(token);
         try
         {
+            using var lease = await LockSourceAsync(token);
             if (state.Mode != BackupMode.Running) throw new SafetyException(L.T("自動コピーは開始されていません。"));
             ValidateRoots(true);
             CheckRetention(token);
@@ -260,19 +265,19 @@ public sealed partial class BackupEngine : IDisposable
                         continue;
                     }
                     RemoveStage(stage);
-                    Record(file.RelativePath, existing == null ? HistoryKind.Added : HistoryKind.Updated,
-                        file.Hash, file.Length, previous, existing);
                     copied++;
                     changes.Add(new FileChange(file.RelativePath, existing == null ? "新規コピー" : "更新", file.Hash, existing));
                     record.LastCopiedUtc = DateTimeOffset.UtcNow;
                     hashes.ConfirmSource(file.RelativePath, record);
                     state.Files[file.RelativePath] = record;
                     Save(); // Each completed file is committed; a crash cannot silently skip an update.
+                    RecordScan(file.RelativePath, existing == null ? HistoryKind.Added : HistoryKind.Updated,
+                        file.Hash, file.Length, previous, existing);
                     continue;
                 }
                 if (record == null || record.DeletedFromSourceUtc != null)
                 {
-                    Record(file.RelativePath, HistoryKind.Added, file.Hash, file.Length);
+                    RecordScan(file.RelativePath, HistoryKind.Added, file.Hash, file.Length);
                     state.Files[file.RelativePath] = new FileRecord { BackupHash = file.Hash, Length = file.Length, LastCopiedUtc = DateTimeOffset.UtcNow };
                 }
                 hashes.ConfirmSource(file.RelativePath, state.Files[file.RelativePath]);
@@ -288,7 +293,7 @@ public sealed partial class BackupEngine : IDisposable
                     }
                     if (record.DeletedFromSourceUtc == null)
                     {
-                        Record(relative, HistoryKind.DeletedAtSource, record.BackupHash, record.Length);
+                        RecordScan(relative, HistoryKind.DeletedAtSource, record.BackupHash, record.Length);
                         record.DeletedFromSourceUtc = DateTimeOffset.UtcNow;
                     }
                     changes.Add(new FileChange(relative, "削除済み・バックアップ保持", null, record.BackupHash));
@@ -310,6 +315,7 @@ public sealed partial class BackupEngine : IDisposable
         await gate.WaitAsync(token); // Wait for any current write to finish before acknowledging pause.
         try
         {
+            using var lease = await LockSourceAsync(token, copying: false);
             if (!state.Initialized) throw new SafetyException(L.T("初回バックアップが未完了です。"));
             state.Mode = BackupMode.Restoring;
             state.Notice = L.T("復元モード。再起動しても自動コピーは再開しません。");
@@ -329,7 +335,8 @@ public sealed partial class BackupEngine : IDisposable
         try
         {
             RequireRestoreMode();
-            ValidateRoots(true);
+            var local = snapshotId != null || expectedHash != null;
+            ValidateRoots(true, local);
             var store = snapshotId == null ? null : OpenSnapshots();
             var files = store?.Read(snapshotId!).Files.ToDictionary(f => f.RelativePath, StringComparer.OrdinalIgnoreCase);
             var input = store?.Blobs ?? PathSafety.Normalize(inputDirectory ?? profile.BackupDirectory);
@@ -352,7 +359,7 @@ public sealed partial class BackupEngine : IDisposable
                 var snapshot = FileInventory.TryCapture(input, relative, stage, blob ?? expectedHash, null, blob)!;
                 items.Add(new RestoreItem(relative, snapshot.Hash, originalHash));
             }
-            var plan = new RestorePlan(id, input, stage, items);
+            var plan = new RestorePlan(id, input, stage, items) { Local = local };
             JsonFiles.Write(Path.Combine(stage, ".msys-backup-restore-plan.json"), plan);
             Log(L.F($"復元プレビューを作成しました: {items.Count} 件。作業元は変更していません。"));
             return plan;
@@ -366,7 +373,7 @@ public sealed partial class BackupEngine : IDisposable
         try
         {
             RequireRestoreMode();
-            ValidateRoots(true);
+            ValidateRoots(true, plan.Local);
             if (!Guid.TryParseExact(plan.Id, "N", out _) || !PathSafety.Within(plan.StageDirectory, profile.RecoveryDirectory)
                 || PathSafety.Normalize(plan.StageDirectory) == PathSafety.Normalize(profile.RecoveryDirectory))
                 throw new SafetyException(L.T("復元プランの退避先が不正です。"));
@@ -398,7 +405,7 @@ public sealed partial class BackupEngine : IDisposable
                 foreach (var item in plan.Items)
                 {
                     token.ThrowIfCancellationRequested();
-                    ValidateRoots(true);
+                    ValidateRoots(true, plan.Local);
                     var staged = PathSafety.Resolve(plan.StageDirectory, item.RelativePath);
                     var length = new FileInfo(staged).Length;
                     WriteVerified(staged,
@@ -412,7 +419,7 @@ public sealed partial class BackupEngine : IDisposable
                     if (state.Files.TryGetValue(item.RelativePath, out var record))
                     {
                         record.SourceStamp = record.DestinationStamp = null;
-                        var destinationHash = FileInventory.HashIfExists(PathSafety.Resolve(profile.BackupDirectory, item.RelativePath));
+                        var destinationHash = plan.Local ? null : FileInventory.HashIfExists(PathSafety.Resolve(profile.BackupDirectory, item.RelativePath));
                         if (destinationHash == item.StagedHash)
                         {
                             record.BackupHash = destinationHash;
@@ -478,12 +485,14 @@ public sealed partial class BackupEngine : IDisposable
                     updates.Add(relative, actual);
                 }
             }
+            PreserveCollisions(recovery, updates, token);
             JsonFiles.Write(Path.Combine(recovery, ".msys-backup-reconcile.json"), updates);
             foreach (var (relative, hash) in updates)
             {
                 var preserved = hash == null ? null : PathSafety.Resolve(recovery, relative);
                 var length = preserved == null ? 0 : new FileInfo(preserved).Length;
                 Record(relative, HistoryKind.Reconciled, hash, length, preserved, hash);
+                state.Files.TryAdd(relative, new FileRecord());
                 state.Files[relative].SourceStamp = state.Files[relative].DestinationStamp = null;
                 state.Files[relative].BackupHash = hash;
                 state.Files[relative].Length = length;
@@ -496,14 +505,15 @@ public sealed partial class BackupEngine : IDisposable
         finally { gate.Release(); }
     }
 
-    private void ValidateRoots(bool requireInitialized)
+    private void ValidateRoots(bool requireInitialized, bool local = false)
     {
-        PathSafety.Validate(profile);
+        PathSafety.Validate(profile, local);
         if (!Directory.Exists(profile.SourceDirectory)) throw new SafetyException(L.T("作業元が見つかりません。削除とは扱いません。"));
         if (!requireInitialized) return;
         if (!state.Initialized) throw new SafetyException(L.T("初回退避とコピーを先に実行してください。"));
         if (PathSafety.DirectoryIdentity(profile.SourceDirectory) != state.SourceIdentity)
             throw new SafetyException(L.T("作業元のフォルダーが入れ替わっています。自動処理を中止します。"));
+        if (local) return;
         if (!Directory.Exists(profile.BackupDirectory) || PathSafety.DirectoryIdentity(profile.BackupDirectory) != state.BackupIdentity)
             throw new SafetyException(L.T("コピー先が消失・入れ替わっています。自動作成や上書きを行いません。"));
         var marker = Path.Combine(profile.BackupDirectory, PathSafety.MarkerName);
@@ -657,5 +667,10 @@ public sealed partial class BackupEngine : IDisposable
         Message?.Invoke(message);
     }
 
-    public void Dispose() { processLock.Dispose(); gate.Dispose(); }
+    public void Dispose()
+    {
+        lock (openEngines) openEngines.Remove(this);
+        processLock.Dispose();
+        gate.Dispose();
+    }
 }

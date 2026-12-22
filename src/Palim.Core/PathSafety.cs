@@ -53,15 +53,18 @@ public static class PathSafety
         return full;
     }
 
-    public static void Validate(BackupProfile profile)
+    public static void Validate(BackupProfile profile) => Validate(profile, false);
+
+    internal static void Validate(BackupProfile profile, bool skipDestination)
     {
         if (!Guid.TryParseExact(profile.Id, "N", out _)) throw new SafetyException(L.T("プロファイル ID が不正です。"));
         if (profile.QuietSeconds < 1 || profile.ScanIntervalSeconds < 1)
             throw new SafetyException(L.T("監視間隔は正の値で指定してください。"));
-        ValidateRoots(profile.SourceDirectory, profile.BackupDirectory, profile.StateDirectory, profile.RecoveryDirectory);
+        ValidateRoots([profile.SourceDirectory, profile.BackupDirectory, profile.StateDirectory, profile.RecoveryDirectory],
+            skipDestination ? Normalize(profile.BackupDirectory) : null);
     }
 
-    internal static void ValidateRoots(params string[] paths)
+    internal static void ValidateRoots(string[] paths, string? offline)
     {
         var roots = paths.Select(Normalize).ToArray();
         foreach (var root in roots)
@@ -70,7 +73,7 @@ public static class PathSafety
             if (root == Path.TrimEndingDirectorySeparator(Path.GetPathRoot(root)!) || root == Path.GetPathRoot(root)
                 || root.StartsWith(@"\\?\", StringComparison.Ordinal) || root.StartsWith(@"\\.\", StringComparison.Ordinal))
                 throw new SafetyException(L.T("ドライブ全体や共有フォルダーの直下は対象にできません。その中のフォルダーを指定してください。"));
-            EnsureNoLinks(root);
+            if (root != offline) EnsureNoLinks(root);
         }
         for (var i = 0; i < roots.Length; i++)
             for (var j = i + 1; j < roots.Length; j++)

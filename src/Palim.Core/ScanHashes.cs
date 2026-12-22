@@ -22,11 +22,7 @@ public sealed partial class BackupEngine
     }
 }
 
-public sealed record FileStamp(long Length, DateTime LastWriteUtc)
-{
-    internal static FileStamp Read(FileStream input) =>
-        new(input.Length, File.GetLastWriteTimeUtc(input.SafeFileHandle));
-}
+public sealed partial record FileStamp(long Length, DateTime LastWriteUtc);
 
 internal sealed class ScanHashes(Dictionary<string, FileRecord> records)
 {
@@ -35,7 +31,7 @@ internal sealed class ScanHashes(Dictionary<string, FileRecord> records)
     public string Source(string relative, FileStream input)
     {
         var stamp = FileStamp.Read(input);
-        if (records.TryGetValue(relative, out var record) && record.BackupHash != null && record.SourceStamp == stamp)
+        if (records.TryGetValue(relative, out var record) && record.BackupHash != null && stamp.Matches(record.SourceStamp))
             return record.BackupHash;
 
         var hash = FileInventory.Hash(input);
@@ -52,7 +48,7 @@ internal sealed class ScanHashes(Dictionary<string, FileRecord> records)
     public static string Destination(FileRecord record, FileStream input)
     {
         var stamp = FileStamp.Read(input);
-        if (record.BackupHash != null && record.DestinationStamp == stamp) return record.BackupHash;
+        if (record.BackupHash != null && stamp.Matches(record.DestinationStamp)) return record.BackupHash;
         var hash = FileInventory.Hash(input);
         if (hash == record.BackupHash) record.DestinationStamp = stamp;
         return hash;
