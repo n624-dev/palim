@@ -313,7 +313,10 @@ internal static class HomeViews
         navigation.MenuItems.Add(new NavigationViewItem { Content = L.T("記録"), Icon = new SymbolIcon(Symbol.List), Tag = "records" });
         navigation.SelectedItem = home;
         // The built-in settings entry is labelled in the Windows language, which can differ from the app's.
-        navigation.Loaded += (_, _) => { if (navigation.SettingsItem is NavigationViewItem settings) settings.Content = L.T("設定"); };
+        navigation.Loaded += (_, _) => { if (navigation.SettingsItem is not NavigationViewItem settings) return;
+            settings.Content = L.T("設定");
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(settings, L.T("設定")); // What a screen reader says.
+        };
         navigation.SelectionChanged += (_, args) =>
         {
             if (args.IsSettingsSelected) SettingsView.Settings(window);

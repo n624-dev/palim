@@ -55,7 +55,7 @@ partial class Smoke
             Menu("整合性を確認");
             Find("問題はありません");
             Shot("verified");
-            Click("閉じる");
+            Click("#CloseButton");
             Menu("一覧から外す");
             Find("外す");
             Shot("remove-confirm");
@@ -76,10 +76,10 @@ partial class Smoke
             Find("退避して戻す");
             Shot("restore-review");
             Click("退避して戻す");
-            Find("閉じる");
+            Find("#CloseButton");
             Expect(Combine(Source, "keep.txt"), "keep");
             Shot("restored");
-            Click("閉じる");
+            Click("#CloseButton");
             Click("復元を終える");
             Find("再開する");
             Shot("resume");
@@ -117,9 +117,9 @@ partial class Smoke
             {
                 Find("保留を見る");
                 Menu("保留を見る");
-                Find("閉じる");
+                Find("#CloseButton");
                 Shot("pending");
-                Click("閉じる");
+                Click("#CloseButton");
             }
             Expect(Combine(Copy, "busy.txt"), "");
             Menu("コピー先を追加");
@@ -164,9 +164,9 @@ partial class Smoke
         Find("バックアップを引き継ぐ");
         Shot("takeover");
         Click("バックアップを引き継ぐ");
-        Find("閉じる");
+        Find("#CloseButton");
         Shot("conflicts");
-        Click("閉じる");
+        Click("#CloseButton");
         Find("戻す");
         Shot("missing-only");
         Click("戻す");

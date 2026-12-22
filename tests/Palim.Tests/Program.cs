@@ -763,6 +763,8 @@ var tests = new (string Name, Func<Task> Run)[]
             await session.StartAsync();
             for (var i = 0; i < 100 && session.Status?.LastScanUtc == null; i++) await Task.Delay(100);
             True(session.Status?.LastScanUtc != null);
+            // The scan is recorded a moment before the session stops reporting that it is copying.
+            for (var i = 0; i < 100 && session.Health == FolderHealth.Copying; i++) await Task.Delay(100);
             Equal(1, session.PendingCount);
             Equal(FolderHealth.NeedsAttention, session.Health);
         }
