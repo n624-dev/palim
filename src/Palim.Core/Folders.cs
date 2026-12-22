@@ -2,6 +2,7 @@ namespace Palim.Core;
 
 public sealed record CatalogData
 {
+    public RetentionSettings? Retention { get; init; }
     public int SchemaVersion { get; init; } = 1;
     public List<BackupProfile> Folders { get; init; } = [];
     /// <summary>Folders taken off the list. Re-adding the same pair reuses its identity and recovery data.</summary>
@@ -12,7 +13,11 @@ public sealed record CatalogData
 public sealed class FolderCatalog
 {
     private readonly string path;
-    private CatalogData data;
+    private volatile CatalogData data;
+    // Background maintenance must not enumerate the lists while the UI edits them.
+    private volatile BackupProfile[] profiles = [];
+    internal IReadOnlyList<BackupProfile> Profiles => profiles;
+    public RetentionSettings Retention => data.Retention!;
     public string AppDirectory { get; }
     public IReadOnlyList<BackupProfile> Folders => data.Folders;
 
@@ -21,16 +26,24 @@ public sealed class FolderCatalog
         AppDirectory = PathSafety.Normalize(appDirectory);
         path = Path.Combine(AppDirectory, "folders.json");
         PathSafety.EnsureNoLinks(path);
+        var old = Path.Combine(AppDirectory, "settings.json");
         if (File.Exists(path))
         {
             data = JsonFiles.Read<CatalogData>(path);
             if (data.SchemaVersion != 1) throw new SafetyException(L.T("この版では読めないフォルダー一覧です。"));
+            if (data.Retention == null)
+            {
+                var existing = data.Folders.Count != 0 || data.Removed.Count != 0 || File.Exists(old);
+                SetRetention(new RetentionSettings(existing ? null : 90));
+            }
+            else data.Retention.Validate();
+            profiles = [.. data.Folders, .. data.Removed];
             return;
         }
-        data = new CatalogData();
+        var legacy = File.Exists(old);
+        data = new CatalogData { Retention = new RetentionSettings(legacy ? null : 90) };
         // Version 0.1 kept one folder in settings.json. The old files stay, so going back still works.
-        var old = Path.Combine(AppDirectory, "settings.json");
-        if (!File.Exists(old)) return;
+        if (!legacy) return;
         PathSafety.EnsureNoLinks(old);
         var profile = JsonFiles.Read<BackupProfile>(old);
         data.Folders.Add(profile);
@@ -96,11 +109,20 @@ public sealed class FolderCatalog
 
     private static bool Same(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
-    private void Save()
+    public void SetRetention(RetentionSettings settings)
+    {
+        settings.Validate();
+        var updated = data with { Retention = settings };
+        Save(updated);
+        data = updated;
+    }
+
+    private void Save(CatalogData? updated = null)
     {
         Directory.CreateDirectory(AppDirectory);
         PathSafety.EnsureSingleLinkForWrite(path);
-        JsonFiles.Write(path, data);
+        JsonFiles.Write(path, updated ?? data);
+        profiles = [.. data.Folders, .. data.Removed];
     }
 }
 
@@ -138,7 +160,7 @@ public sealed class FolderSession : IAsyncDisposable
     {
         try
         {
-            engine = new BackupEngine(Profile);
+            engine = new BackupEngine(Profile, catalog);
             worker = new BackupWorker(engine);
             engine.Message += Forward;
             engine.Progress += value => { progress = value; Changed?.Invoke(); };

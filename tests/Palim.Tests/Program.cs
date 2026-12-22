@@ -7,6 +7,121 @@ Directory.CreateDirectory(root);
 var failures = new List<string>();
 var tests = new (string Name, Func<Task> Run)[]
 {
+    ("Retention defaults, upgrade protection and limits survive reload", () =>
+    {
+        using var fixture = new Fixture(root);
+        var app = Directory.CreateDirectory(Path.Combine(fixture.Root, "app")).FullName;
+        var path = Path.Combine(app, "folders.json");
+        var catalog = new FolderCatalog(app);
+        Equal(new RetentionSettings(90), catalog.Retention);
+        catalog.Add(fixture.Profile);
+        Equal(catalog.Retention, new FolderCatalog(app).Retention);
+        foreach (var key in new[] { "Folders", "Removed" })
+        {
+            JsonFiles.Write(path, new Dictionary<string, BackupProfile[]> { [key] = [fixture.Profile] });
+            catalog = new FolderCatalog(app);
+            Equal(new RetentionSettings(), catalog.Retention);
+            Equal(catalog.Retention, JsonFiles.Read<CatalogData>(path).Retention);
+        }
+        catalog.SetRetention(new(60, 123));
+        ThrowsSync(() => catalog.SetRetention(new(1)));
+        ThrowsSync(() => catalog.SetRetention(new(30, -1)));
+        Equal(new RetentionSettings(60, 123), new FolderCatalog(app).Retention);
+        return Task.CompletedTask;
+    }),
+    ("Retention previews whole dated folders and applies age then size oldest first", async () =>
+    {
+        var area = Path.Combine(root, Guid.NewGuid().ToString("N"));
+        var catalog = new FolderCatalog(Path.Combine(area, "app"));
+        var profile = catalog.Propose(Path.Combine(area, "source"), Path.Combine(area, "backup"), new FileFilter());
+        catalog.Add(profile);
+        string Make(string purpose, int days, string content)
+        {
+            var date = DateTime.UtcNow.AddDays(-days).ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture);
+            var path = Path.Combine(profile.RecoveryDirectory, $"{purpose}-{date}-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(Path.Combine(path, "docs"));
+            File.WriteAllText(Path.Combine(path, "docs", "a.txt"), content);
+            return path;
+        }
+        var recent = Make("initial-source", 1, "last");
+        var old = Make("backup-before-update", 40, "old");
+        var middle = Make("destination-before-reconcile", 5, "middle");
+        var other = Make("unknown", 100, "keep");
+        var malformed = Make("initial-source-extra", 100, "keep");
+        if (!OperatingSystem.IsWindows())
+        {
+            var linked = Make("source-write-rollback", 100, "keep");
+            Directory.CreateSymbolicLink(Path.Combine(linked, "link"), other);
+        }
+        var settings = new RetentionSettings(30, 5);
+        await using (var session = new FolderSession(catalog, profile))
+        {
+            Equal(new RetentionPreview(13, 1, 3), await session.Engine.PreviewRetentionAsync(new(30)));
+            Equal(new RetentionPreview(13, 2, 9), await session.Engine.PreviewRetentionAsync(settings));
+            True(Directory.Exists(old) && Directory.Exists(middle));
+            catalog.SetRetention(settings);
+        }
+        await using var reopened = new FolderSession(catalog, profile);
+        Equal(new RetentionPreview(4, 0, 0), await reopened.Engine.PreviewRetentionAsync(settings));
+        False(Directory.Exists(old) || Directory.Exists(middle));
+        True(Directory.Exists(recent) && Directory.Exists(other) && Directory.Exists(malformed));
+        if (!OperatingSystem.IsWindows()) True(Directory.EnumerateDirectories(profile.RecoveryDirectory, "source-write-rollback-*").Any());
+    }),
+    ("Retention leaves another folder's source inside recovery untouched", async () =>
+    {
+        var area = Path.Combine(root, Guid.NewGuid().ToString("N"));
+        var catalog = new FolderCatalog(Path.Combine(area, "app"));
+        var profile = catalog.Propose(Path.Combine(area, "source"), Path.Combine(area, "backup"), new FileFilter());
+        catalog.Add(profile);
+        var source = Path.Combine(profile.RecoveryDirectory, "initial-source-20200101-000000-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(source);
+        var path = Path.Combine(source, "a.txt");
+        File.WriteAllText(path, "keep");
+        catalog.Add(catalog.Propose(source, Path.Combine(area, "other"), new FileFilter()));
+        await using var session = new FolderSession(catalog, profile);
+        await Throws(() => session.Engine.PreviewRetentionAsync(catalog.Retention));
+        Equal("keep", File.ReadAllText(path));
+    }),
+    ("Retention protects an active restore across restart and keeps purged history readable", async () =>
+    {
+        var area = Path.Combine(root, Guid.NewGuid().ToString("N"));
+        var catalog = new FolderCatalog(Path.Combine(area, "app"));
+        var profile = catalog.Propose(Path.Combine(area, "source"), Path.Combine(area, "backup"), new FileFilter());
+        catalog.Add(profile);
+        Directory.CreateDirectory(profile.SourceDirectory);
+        var source = Path.Combine(profile.SourceDirectory, "a.txt");
+        File.WriteAllText(source, "first");
+        RestorePlan plan;
+        HistoryEntry entry;
+        await using (var session = new FolderSession(catalog, profile))
+        {
+            var engine = session.Engine;
+            await engine.InitializeAsync();
+            await engine.ResumeAsync();
+            File.WriteAllText(source, "second");
+            await engine.SyncAsync();
+            entry = (await engine.ReadHistoryAsync()).First();
+            await engine.BeginRestoreAsync();
+            plan = await engine.PrepareHistoryRestoreAsync(entry);
+            catalog.SetRetention(new(null, 1));
+        }
+        await using var reopened = new FolderSession(catalog, profile);
+        var current = reopened.Engine;
+        var preview = await current.PreviewRetentionAsync(catalog.Retention);
+        True(preview.CurrentBytes > 1 && preview.DeleteCount == 0);
+        True(current.GetPreservedPath(entry) != null);
+        await current.ApplyRestoreAsync(plan);
+        await current.CompleteRestoreAsync();
+        await current.ResumeAsync();
+        await current.SyncAsync();
+        True(current.GetPreservedPath(entry) == null);
+        True((await current.ReadHistoryAsync()).Contains(entry));
+        Equal("first", File.ReadAllText(source));
+        Equal("first", File.ReadAllText(Path.Combine(profile.BackupDirectory, "a.txt")));
+        catalog.SetRetention(new(null, 0));
+        await current.SyncAsync();
+        Equal(0L, (await current.PreviewRetentionAsync(catalog.Retention)).CurrentBytes);
+    }),
     ("Copy stages are temporary and startup cleanup is confined to direct stages", async () =>
     {
         using var fixture = new Fixture(root);
@@ -286,6 +401,7 @@ var tests = new (string Name, Func<Task> Run)[]
         JsonFiles.Write(Path.Combine(app, "settings.json"), old);
         ResidentPreferences.Save(Path.Combine(app, "resident.json"), old.Id, true);
         var catalog = new FolderCatalog(app);
+        Equal(new RetentionSettings(), new FolderCatalog(app).Retention);
         Equal(old.Id, catalog.Folders.Single().Id);
         True(File.Exists(catalog.ResumePath(old.Id)));
         await Throws(() => Task.FromResult(catalog.Propose(Path.Combine(area, "one", "sub"), Path.Combine(area, "z"), new FileFilter())));

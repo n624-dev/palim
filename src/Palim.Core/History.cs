@@ -129,17 +129,24 @@ public sealed partial class BackupEngine
 
     private static bool TryFolder(string name, out HistoryKind kind, out DateTimeOffset time)
     {
-        var match = Regex.Match(name, @"\A(initial-source|backup-before-update|source-before-restore-[a-fA-F0-9]{32}"
-            + @"|source-write-rollback|destination-before-reconcile)-(\d{8}-\d{6})-[a-fA-F0-9]{32}\z");
-        kind = match.Groups[1].Value switch
+        var valid = TryRecoveryFolder(name, out var purpose, out time);
+        kind = purpose switch
         {
             "initial-source" => HistoryKind.Added,
             "backup-before-update" => HistoryKind.Updated,
             "destination-before-reconcile" => HistoryKind.Reconciled,
             _ => HistoryKind.Restored
         };
+        return valid && !purpose.StartsWith("restore-stage-", StringComparison.Ordinal);
+    }
+
+    private static bool TryRecoveryFolder(string name, out string purpose, out DateTimeOffset time)
+    {
+        var match = Regex.Match(name, @"\A(initial-source|backup-before-update|(?:source-before-restore|restore-stage)-[a-fA-F0-9]{32}"
+            + @"|source-write-rollback|destination-before-reconcile)-(\d{8}-\d{6})-[a-fA-F0-9]{32}\z");
+        purpose = match.Groups[1].Value;
         return DateTimeOffset.TryParseExact(match.Groups[2].Value, "yyyyMMdd-HHmmss",
-            CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out time);
+            CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out time);
     }
 
     private static IEnumerable<string> PreservedFiles(string folder)
