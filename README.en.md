@@ -47,7 +47,7 @@ Download the file for your PC from [Releases](https://github.com/n624-dev/palim/
 
 ![Choosing which files to copy](docs/images/en/add.png)
 
-Closing the window leaves Palim in the tray; right-click the tray icon to exit. Turn on start with Windows in Settings (off by default).
+Closing the window leaves Palim in the tray; right-click the tray icon to exit. Turn on start with Windows in Settings.
 
 The mark on the tray icon shows the state: a green check for up to date, blue arrows while copying, yellow when paused and orange when something needs your attention.
 
@@ -109,7 +109,7 @@ The setting limits only what goes through MCP. An AI that can run commands can c
 
 | Setting | Allowed |
 |---|---|
-| Read (default) | State, history, saved text up to 256 KiB and diffs |
+| Read | State, history, saved text up to 256 KiB and diffs |
 | Read and write | Also copy, pause, resume and verify |
 | Read, write and execute | Also restore |
 

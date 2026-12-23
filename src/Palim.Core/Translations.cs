@@ -8,7 +8,7 @@ public static class Translations
         ["すぐに警告"] = "Warn immediately",
         ["1時間後"] = "After 1 hour",
         ["8時間後"] = "After 8 hours",
-        ["24時間後（初期値）"] = "After 24 hours (default)",
+        ["24時間後"] = "After 24 hours",
         ["3日後"] = "After 3 days",
         ["警告しない"] = "Never warn",
         ["使用中の{0}件は閉じたあとコピーします"] = "Files in use will be copied once closed ({0})",
