@@ -16,7 +16,7 @@ partial class Smoke
         catch (Exception error) { Log("No status: " + error.Message); }
     }
 
-    // Destinations that go away and come back: a SUBST letter and removable volumes made from virtual disks.
+    // Destinations that go away and come back: a SUBST letter, a network share and removable volumes made from virtual disks.
     static void Drives(int rounds)
     {
         var failures = new List<string>();
@@ -35,6 +35,7 @@ partial class Smoke
             foreach (var file in Directory.GetFiles(Source)) File.Delete(file);
         }
         Case("subst", Substituted);
+        Case("share", Shared);
         Case("ntfs", () => Removable("ntfs", rounds));
         Case("exfat", () => Removable("exfat", rounds));
         Check(failures.Count == 0, "Failed: " + string.Join(", ", failures));
@@ -45,21 +46,35 @@ partial class Smoke
     static void Substituted()
     {
         var letter = FreeLetter() + ":";
-        var target = Directory.CreateDirectory(Combine(Work, "substituted")).FullName;
-        Run("subst", letter, target);
+        Returning(letter, target => Run("subst", letter, target), () => Run("subst", letter, "/d"));
+    }
+
+    // Deleting a share also cuts the connections that are open.
+    static void Shared()
+    {
+        var name = "palim-" + Guid.NewGuid().ToString("N")[..8];
+        Returning(@"\\localhost\" + name, target => Run("net", "share", $"{name}={target}", $"/grant:{Environment.UserDomainName}\\{Environment.UserName},full"),
+            () => Run("net", "share", name, "/delete", "/y"));
+    }
+
+    static void Returning(string root, Action<string> connect, Action disconnect)
+    {
+        var target = Directory.CreateDirectory(Combine(Work, "target-" + Guid.NewGuid().ToString("N")[..8])).FullName;
+        connect(target);
         try
         {
-            Copy = letter + @"\copy";
+            Copy = root + @"\copy";
             Seed();
             Launch();
-            Run("subst", letter, "/d");
+            disconnect();
             File.WriteAllText(Combine(Source, "away.txt"), "while away");
-            Wait("missing drive reported", () => Health() == "NeedsAttention");
-            Run("subst", letter, target);
+            Wait("missing destination reported", () => Health() == "NeedsAttention");
+            Log(Problem());
+            connect(target);
             Expect(Combine(Copy, "away.txt"), "while away");
             Wait("resident ready", () => Health() == "UpToDate");
         }
-        finally { if (Directory.Exists(letter + @"\")) Run("subst", letter, "/d"); }
+        finally { if (Directory.Exists(root + @"\")) disconnect(); }
     }
 
     static void DiskPart(params string[] lines)

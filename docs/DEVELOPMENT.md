@@ -5,6 +5,7 @@
 - [仕組み](#仕組み)
 - [データの置き場所](#データの置き場所)
 - [リリース](#リリース)
+- [CI の試験](#ci-の試験)
 - [手動の結合テスト](#手動の結合テスト)
 
 ## ビルドとテスト
@@ -31,6 +32,7 @@ dotnet publish src/Palim.Cli/Palim.Cli.csproj -c Release -r win-x64 -o artifacts
 | `src/Palim.App` | WinUI 3 の画面、タスクトレイ、自動開始 |
 | `src/Palim.Cli` | `palim-cli` と MCP サーバー |
 | `packaging`、`scripts` | インストーラーと、その試験 |
+| `scripts/ci` | 実際の Windows でアプリを動かす CI の試験 |
 
 **画面の文字**は、コード内の日本語をキーにしています。`L.T("…")` と `L.F($"…")` で表示し、英訳は `src/Palim.Core/Translations.cs` に足します。訳の抜けはテストで検出します。
 
@@ -105,7 +107,25 @@ profiles/<profile-id>/recovery/     初回退避、上書き前の内容、復�
 
 `scripts/test-installer.ps1` は現在のユーザーのレジストリを変更するため、CI でだけ実行できます。
 
+## CI の試験
+
+push のたびに、x64 と Arm の Windows で次の試験をします。スクリーンショットと記録は、各ジョブの成果物に残ります。
+
+| 試験 | 内容 |
+|---|---|
+| `tests` | `tests/Palim.Tests` |
+| `installer` | 導入、更新、移動、削除と、公開済みの 1.0.0 からの更新 |
+| `crash` | コピー中の強制終了とサインアウト |
+| `drives` | ドライブとネットワーク共有の切断、再接続、書き込み中の取り外し、空き容量不足 |
+| `startup`、`editor` | CLI や MCP と同時の起動、Vim で開いているファイル |
+| `states`、`ui` | 警告、保留、確認待ち、復元、設定などの画面 |
+| `cli`、`unc`、`mcp`、`tray` | CLI、ネットワーク共有、MCP の権限、通知領域 |
+
+試験の本体は `scripts/ci`、組み合わせは `.github/workflows/build.yml` にあります。Arm で試す画面は一部です。
+
 ## 手動の結合テスト
+
+CI で試せないものだけを、手元の Windows で確認します。
 
 ### OneDrive
 
