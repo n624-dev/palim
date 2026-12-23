@@ -578,6 +578,8 @@ public sealed partial class BackupEngine : IDisposable
             RequireReviewedRestores();
             ValidateRoots(true);
             ValidateDestination(false);
+            if (state.MassChange is { } hold && hold.Paths.All(path => MatchesBackup(path, token)))
+                state.MassChange = null;
             state.Mode = BackupMode.Stopped;
             state.Notice = L.T("復元モードを終了しました。自動コピーは停止中です。開始は別途操作してください。");
             Save();

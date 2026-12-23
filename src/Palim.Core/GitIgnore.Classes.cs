@@ -3,7 +3,7 @@ namespace Palim.Core;
 internal sealed partial class GitIgnore
 {
     // Retry only the most recent star. Each other token consumes one character.
-    private static bool MatchesClasses(string pattern, string name)
+    private static bool MatchesName(string pattern, string name)
     {
         int p = 0, i = 0, star = -1, retry = 0;
         while (i < name.Length)
@@ -24,24 +24,28 @@ internal sealed partial class GitIgnore
     private static bool MatchesCharacter(string pattern, ref int p, char value)
     {
         var ch = pattern[p++];
+        if (ch == '\\') return p < pattern.Length && char.ToUpperInvariant(pattern[p++]) == value;
         if (ch == '?') return true;
         if (ch != '[') return char.ToUpperInvariant(ch) == value;
 
         var start = p;
         var negate = start < pattern.Length && pattern[start] is '!' or '^';
         if (negate) start++;
-        // A leading ] belongs to the class. An unmatched [ is literal.
-        if (start == pattern.Length) return value == '[';
-        var end = pattern.IndexOf(']', start + 1);
-        if (end < 0) return value == '[';
+        // A leading or escaped ] belongs to the class.
+        var end = start;
+        while (end < pattern.Length && (end == start || pattern[end] != ']'))
+            end += pattern[end] == '\\' ? 2 : 1;
+        if (end >= pattern.Length) return false;
         p = end + 1;
         for (var j = start; j < end; j++)
         {
+            if (pattern[j] == '\\') j++;
             var first = char.ToUpperInvariant(pattern[j]);
             var last = first;
             if (j + 2 < end && pattern[j + 1] == '-')
             {
                 j += 2;
+                if (pattern[j] == '\\') j++;
                 last = char.ToUpperInvariant(pattern[j]);
             }
             if (first <= value && value <= last) return !negate;

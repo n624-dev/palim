@@ -301,6 +301,27 @@ var tests = new (string Name, Func<Task> Run)[]
         True(fixture.Engine.GetPreservedPath(update) == null);
         Equal(5, (await fixture.Engine.ReadHistoryAsync(name)).Count);
     }),
+    ("Legacy import keeps readable versions and syncs past a locked version", async () =>
+    {
+        using var f = new Fixture(root);
+        f.Write("locked", "old");
+        f.Write("other", "keep");
+        var checkpoint = await f.Engine.InitializeAsync();
+        File.Delete(Path.Combine(f.Profile.StateDirectory, "history.jsonl"));
+        f.Reopen();
+        await f.Engine.ResumeAsync();
+        f.Write("locked", "new");
+        var path = Path.Combine(checkpoint, "locked");
+        using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            Equal(1, (await f.Engine.SyncAsync()).Copied);
+        Equal("new", f.ReadBackup("locked"));
+        Equal("old", File.ReadAllText(path));
+        var entries = await f.Engine.ReadHistoryAsync();
+        True(entries.Any(e => e.RelativePath == "other" && e.PreservedHash != null));
+        var skipped = entries.Single(e => e.RelativePath == "locked" && e.Kind == HistoryKind.Added);
+        True(f.Engine.GetPreservedPath(skipped) == null);
+        False((await f.Engine.VerifyIntegrityAsync()).HistoryComplete);
+    }),
     ("Missing history reads dated recovery files in memory and refuses unsafe paths", async () =>
     {
         using var fixture = new Fixture(root);
@@ -987,13 +1008,7 @@ var tests = new (string Name, Func<Task> Run)[]
         using var fixture = new Fixture(root);
         fixture.Write("x.txt", "keep");
         var alias = Path.Combine(fixture.Root, "alias");
-        var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
-        {
-            FileName = "cmd.exe", Arguments = $"/c mklink /J \"{alias}\" \"{fixture.Profile.SourceDirectory}\"",
-            RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true
-        })!;
-        await process.WaitForExitAsync();
-        Equal(0, process.ExitCode);
+        await CreateJunction(alias, fixture.Profile.SourceDirectory);
         ThrowsSync(() => PathSafety.Validate(fixture.Profile with { BackupDirectory = alias }));
         Directory.CreateDirectory(fixture.Profile.RecoveryDirectory);
         var stage = Path.Combine(fixture.Profile.RecoveryDirectory, "copy-stage-alias");
@@ -1182,20 +1197,44 @@ var tests = new (string Name, Func<Task> Run)[]
         Equal(1, plan.Items.Count);
         await fixture.Engine.CompleteRestoreAsync();
         await fixture.Engine.ApproveMassChange();
-        fixture.Write("0.txt", "different");
+        fixture.Write("0.txt", "changed"); // Same length as the approved "updated".
         await fixture.Engine.ResumeAsync();
         await Throws(() => fixture.Engine.SyncAsync());
+        True(fixture.Engine.Status.MassChange!.Fingerprint != hold.Fingerprint);
+        False(Directory.Exists(fixture.Backup("new")));
         Equal("original", fixture.ReadBackup("0.txt"));
         await fixture.Engine.ApproveMassChange();
         await fixture.Engine.ResumeAsync();
         Equal(50, (await fixture.Engine.SyncAsync()).Copied);
-        Equal("different", fixture.ReadBackup("0.txt"));
+        Equal("changed", fixture.ReadBackup("0.txt"));
         Equal("original", fixture.ReadBackup("49.txt"));
         Equal(1, fixture.Engine.Status.RetainedDeleted);
         for (var i = 0; i < 49; i++) fixture.Write($"{i}.txt", "again");
         Equal(49, (await fixture.Engine.SyncAsync()).Copied);
         for (var i = 0; i < 50; i++) fixture.Write($"{i}.txt", "another");
         await Throws(() => fixture.Engine.SyncAsync());
+    }),
+    ("Only restoring all held changes clears a mass deletion hold", async () =>
+    {
+        using var f = new Fixture(root);
+        var paths = Enumerable.Range(0, 50).Select(i => $"{i}.txt").ToArray();
+        foreach (var path in paths) f.Write(path, "original");
+        await f.Engine.InitializeAsync();
+        await f.Engine.ResumeAsync();
+        foreach (var path in paths) File.Delete(f.Source(path));
+        await Throws(() => f.Engine.SyncAsync());
+        Equal(50, f.Engine.Status.MassChange!.Deletions);
+        await f.Engine.BeginRestoreAsync();
+        await f.Engine.ApplyRestoreAsync(await f.Engine.PrepareRestoreAsync(paths[..1]));
+        await f.Engine.CompleteRestoreAsync();
+        await Throws(() => f.Engine.ResumeAsync());
+        await f.Engine.BeginRestoreAsync();
+        await f.Engine.ApplyRestoreAsync(await f.Engine.PrepareRestoreAsync(paths[1..]));
+        await f.Engine.CompleteRestoreAsync();
+        f.Reopen();
+        True(f.Engine.Status.MassChange == null);
+        await f.Engine.ResumeAsync();
+        Equal(0, (await f.Engine.SyncAsync()).Copied);
     }),
     ("Shared sensitivity controls live sessions and a worker hold blocks resident resume", async () =>
     {
@@ -1948,6 +1987,14 @@ var tests = new (string Name, Func<Task> Run)[]
         Equal(1, (await f.Engine.SyncAsync()).Copied);
         Equal("new", f.ReadBackup("x"));
     }),
+    ("Unsupported final names still compare SUBST ancestors and missing suffixes", () =>
+    {
+        using var f = new Fixture(root);
+        string Target(string drive) => drive == "Z:" ? @"\??\" + f.Source("nested") : @"\Device\Virtual";
+        True(PathSafety.WithinWithoutFinalNames(@"Z:\missing", f.Profile.SourceDirectory, Target));
+        False(PathSafety.WithinWithoutFinalNames(@"Z:\missing", f.Profile.BackupDirectory, Target));
+        return Task.CompletedTask;
+    }),
     ("SUBST aliases share restore holds and protect recovery descendants", async () =>
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -2300,6 +2347,32 @@ var tests = new (string Name, Func<Task> Run)[]
         await Throws(() => catalog.ApplyTakeoverAsync(plan, true));
         False(File.Exists(Path.Combine(source, "a")));
     }),
+    ("Excluded directory links are skipped during initial copy", async () =>
+    {
+        using var f = new Fixture(root);
+        var outside = Directory.CreateDirectory(Path.Combine(f.Root, "outside")).FullName;
+        File.WriteAllText(Path.Combine(outside, "private"), "secret");
+        if (OperatingSystem.IsWindows()) await CreateJunction(f.Source("node_modules"), outside);
+        else Directory.CreateSymbolicLink(f.Source("node_modules"), outside);
+        f.Write("keep", "ok");
+        f.Configure(new FileFilter { EnabledPresets = ["node_modules"] });
+        SourceSummary.Read(f.Profile.SourceDirectory, f.Profile.Filter);
+        await f.Engine.InitializeAsync();
+        False(Directory.Exists(f.Backup("node_modules")));
+        Equal("ok", f.ReadBackup("keep"));
+        ThrowsSync(() => FileInventory.Read(f.Profile.SourceDirectory));
+    }),
+    ("Gitignore distinguishes repeated separators and escaped bracket literals", () =>
+    {
+        using var f = new Fixture(root);
+        f.Write(".gitignore", "//a\n/b\nc//d\ne//\n\\[x\\]\n\\#tag\n\\!keep\nx[ab\\]]\n");
+        var rules = new GitIgnore();
+        rules.Load(f.Profile.SourceDirectory, new FileInfo(f.Source(".gitignore")), default);
+        foreach (var name in new[] { "a", "sub/a", "sub/b", "c/d", "x", "xc" }) False(rules.Ignores(name, false));
+        False(rules.Ignores("e", true));
+        foreach (var name in new[] { "b", "[x]", "sub/[x]", "#tag", "!keep", "x]", "xa" }) True(rules.Ignores(name, false));
+        return Task.CompletedTask;
+    }),
     ("Gitignore handles character classes, ranges and negation", () =>
     {
         using var f = new Fixture(root);
@@ -2368,6 +2441,17 @@ static (FolderCatalog, string, string, string) TakeoverFolders(string root)
     JsonFiles.Write(marker, new BackupOwner(Guid.NewGuid().ToString("N"), "old-source", "old-backup"));
     File.AppendAllText(marker, "  ");
     return (catalog, source, backup, marker);
+}
+
+static async Task CreateJunction(string alias, string target)
+{
+    var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+    {
+        FileName = "cmd.exe", Arguments = $"/c mklink /J \"{alias}\" \"{target}\"",
+        RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true
+    })!;
+    await process.WaitForExitAsync();
+    Equal(0, process.ExitCode);
 }
 
 static void True(bool condition) { if (!condition) throw new Exception("Expected true"); }

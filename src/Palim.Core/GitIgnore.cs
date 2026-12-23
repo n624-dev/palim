@@ -1,5 +1,3 @@
-using System.IO.Enumeration;
-
 namespace Palim.Core;
 
 // Rules are relative to the directory containing each .gitignore, in file order.
@@ -22,7 +20,7 @@ internal sealed partial class GitIgnore
             if (pattern.StartsWith('#')) continue;
             var negated = pattern.StartsWith('!');
             if (negated) pattern = pattern[1..];
-            if (pattern.StartsWith(@"\#") || pattern.StartsWith(@"\!")) pattern = pattern[1..];
+            if (pattern.Contains("//", StringComparison.Ordinal)) continue;
             var directory = pattern.EndsWith('/');
             if (directory) pattern = pattern[..^1];
             if (pattern.Length == 0) continue;
@@ -53,9 +51,6 @@ internal sealed partial class GitIgnore
             if (start == 0) return ignored;
         }
     }
-
-    private static bool MatchesName(string pattern, string name) =>
-        pattern.Contains('[') ? MatchesClasses(pattern, name) : FileSystemName.MatchesSimpleExpression(pattern, name, ignoreCase: true);
 
     // A whole ** component consumes zero or more directories. A trailing /** needs a child.
     private static bool Matches(string[] pattern, string[] path)

@@ -40,6 +40,17 @@ public sealed partial class BackupEngine
         finally { gate.Release(); }
     }
 
+    private bool MatchesBackup(string path, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        try
+        {
+            return state.Files.TryGetValue(path, out var record) && record.BackupHash != null
+                && FileInventory.HashIfExists(PathSafety.Resolve(profile.SourceDirectory, path)) == record.BackupHash;
+        }
+        catch (Exception error) when (IsReadError(error)) { return false; }
+    }
+
     private sealed record AffectedFile(string Path, string? BackupHash, string? SourceHash);
 
     private void CheckMassChanges(FileInventory inventory, PendingSet held)
