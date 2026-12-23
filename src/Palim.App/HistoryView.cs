@@ -39,8 +39,8 @@ internal static class HistoryView
             }
             next.Visibility = found.Length > shown ? Visibility.Visible : Visibility.Collapsed;
             title.Text = found.Length > shown
-                ? L.F($"{session.Name} の履歴（{found.Length}件中 新しい{shown}件）")
-                : L.F($"{session.Name} の履歴（{found.Length}件）");
+                ? L.F($"{session.FolderName} の履歴（{found.Length}件中 新しい{shown}件）")
+                : L.F($"{session.FolderName} の履歴（{found.Length}件）");
             restore.IsEnabled = compare.IsEnabled = false;
         }
 
@@ -66,7 +66,7 @@ internal static class HistoryView
         Filter();
 
         var grid = new Grid { Padding = new Thickness(32, 12, 32, 20), RowSpacing = 10, MaxWidth = 860 };
-        UIElement[] rows = [title, search, Ui.Card(list), Ui.Columns(8, (Ui.Button(L.T("戻る"), window.ShowHome), -1), (new Grid(), 0), (next, -1), (more, -1), (restore, -1))];
+        UIElement[] rows = [Ui.Heading(session, title), search, Ui.Card(list), Ui.Columns(8, (Ui.Button(L.T("戻る"), window.ShowHome), -1), (new Grid(), 0), (next, -1), (more, -1), (restore, -1))];
         for (var i = 0; i < rows.Length; i++)
         {
             grid.RowDefinitions.Add(new RowDefinition { Height = i == 2 ? new GridLength(1, GridUnitType.Star) : GridLength.Auto });

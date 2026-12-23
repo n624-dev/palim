@@ -367,6 +367,27 @@ var tests = new (string Name, Func<Task> Run)[]
         Equal("second", fixture.ReadSource("docs/a.txt"));
         True(Directory.Exists(old.Parent!.FullName));
     }),
+    ("A snapshot can leave out only the files that cannot be read now", async () =>
+    {
+        using var fixture = new Fixture(root);
+        fixture.Write("docs/a.txt", "first");
+        fixture.Write("docs/b.txt", "busy");
+        await fixture.Engine.InitializeAsync();
+        using (new FileStream(fixture.Source("docs/b.txt"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            SnapshotIncompleteException? error = null;
+            try { await fixture.Engine.CreateSnapshotAsync(); }
+            catch (SnapshotIncompleteException caught) { error = caught; }
+            Equal(PendingCause.InUse, error!.Files.Single().Cause);
+            var partial = await fixture.Engine.CreateSnapshotAsync(skipUnreadable: true);
+            Equal("docs/a.txt", partial.Files.Single().RelativePath.Replace('\\', '/'));
+            var listed = (await fixture.Engine.ListSnapshotsAsync()).Single();
+            Equal("docs/b.txt", listed.Skipped.Single().Replace('\\', '/'));
+        }
+        var full = await fixture.Engine.CreateSnapshotAsync();
+        Equal(2, full.Files.Count);
+        Equal(0, full.Skipped.Count);
+    }),
     ("History tracks transitions, tolerates torn lines and restores a verified previous version", async () =>
     {
         using var fixture = new Fixture(root);

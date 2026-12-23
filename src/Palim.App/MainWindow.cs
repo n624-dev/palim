@@ -161,7 +161,10 @@ public sealed class MainWindow : Window
         catch (Exception error)
         {
             Model.Write(L.T("処理を中止しました: ") + error.Message);
-            await AlertAsync(L.T("処理を中止しました"), error.Message);
+            // File errors are explained; the original text stays in the log above.
+            var shown = error is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception
+                ? CopyError.Describe(error) : error.Message;
+            await AlertAsync(L.T("処理を中止しました"), shown);
         }
         finally
         {

@@ -2,7 +2,18 @@ using System.Text.Json;
 
 namespace Palim.Core;
 
-public sealed record FolderSnapshot(string Id, DateTimeOffset CreatedUtc, IReadOnlyList<SnapshotFile> Files);
+public sealed record FolderSnapshot(string Id, DateTimeOffset CreatedUtc, IReadOnlyList<SnapshotFile> Files)
+{
+    /// <summary>Files that could not be read when this state was saved, so it does not hold them.</summary>
+    public IReadOnlyList<string> Skipped { get; init; } = [];
+}
+
+/// <summary>Some files cannot be read now. Saving again with skipUnreadable leaves only those out.</summary>
+public sealed class SnapshotIncompleteException(IReadOnlyList<PendingFile> files)
+    : SafetyException(L.T("作業元をすべて読み取れないため、スナップショットを保存できません。"))
+{
+    public IReadOnlyList<PendingFile> Files { get; } = files;
+}
 
 public sealed record SnapshotList(IReadOnlyList<FolderSnapshot> Snapshots, IReadOnlyList<string> DamagedManifests);
 
@@ -68,15 +79,16 @@ public sealed partial class BackupEngine
         finally { gate.Release(); }
     }, token);
 
-    public Task<FolderSnapshot> CreateSnapshotAsync(CancellationToken token = default) => WithSnapshots(store =>
+    public Task<FolderSnapshot> CreateSnapshotAsync(CancellationToken token = default, bool skipUnreadable = false) => WithSnapshots(store =>
     {
         var identity = PathSafety.DirectoryIdentity(profile.SourceDirectory);
         if (state.Initialized && identity != state.SourceIdentity)
             throw new SafetyException(L.T("作業元のフォルダーが入れ替わっています。自動処理を中止します。"));
         var inventory = FileInventory.Read(profile.SourceDirectory, token, profile.Filter);
-        if (inventory.PendingFiles.Count != 0)
-            throw new SafetyException(L.T("作業元をすべて読み取れないため、スナップショットを保存できません。"));
-        return store.Save(inventory.Files.Values.ToArray(), identity, token);
+        if (inventory.PendingFiles.Count != 0 && !skipUnreadable)
+            throw new SnapshotIncompleteException(inventory.PendingFiles);
+        return store.Save(inventory.Files.Values.ToArray(), identity, token,
+            inventory.PendingFiles.Select(f => f.RelativePath).ToArray());
     }, token);
 
     public Task<IReadOnlyList<FolderSnapshot>> ListSnapshotsAsync(CancellationToken token = default) =>
@@ -100,7 +112,8 @@ public sealed partial class BackupEngine
 internal sealed class SnapshotStore(BackupProfile profile)
 {
     // Even identical captures in the same clock tick need distinct IDs.
-    private sealed record Manifest(Guid CaptureId, string ProfileId, DateTimeOffset CreatedUtc, SnapshotFile[] Files);
+    private sealed record Manifest(Guid CaptureId, string ProfileId, DateTimeOffset CreatedUtc, SnapshotFile[] Files,
+        string[]? Skipped = null);
 
     internal static string DirectoryFor(BackupProfile profile) => profile.SnapshotLocation is string location
         ? Path.Combine(PathSafety.Normalize(location), "Palim-" + profile.Id)
@@ -127,7 +140,7 @@ internal sealed class SnapshotStore(BackupProfile profile)
             if (file == null || !IsHash(file.Hash) || file.Length < 0 || !seen.Add(file.RelativePath)) throw Invalid();
             PathSafety.ValidateRelative(file.RelativePath);
         }
-        return new FolderSnapshot(id, manifest.CreatedUtc, manifest.Files);
+        return new FolderSnapshot(id, manifest.CreatedUtc, manifest.Files) { Skipped = manifest.Skipped ?? [] };
     }
 
     internal SnapshotList List(CancellationToken token)
@@ -154,7 +167,7 @@ internal sealed class SnapshotStore(BackupProfile profile)
         return new(snapshots.OrderByDescending(s => s.CreatedUtc).ToArray(), damaged);
     }
 
-    internal FolderSnapshot Save(SnapshotFile[] files, string identity, CancellationToken token)
+    internal FolderSnapshot Save(SnapshotFile[] files, string identity, CancellationToken token, string[] skipped)
     {
         var blobs = Directory.CreateDirectory(Blobs).FullName;
         Directory.CreateDirectory(Manifests);
@@ -175,7 +188,7 @@ internal sealed class SnapshotStore(BackupProfile profile)
         token.ThrowIfCancellationRequested();
         if (PathSafety.DirectoryIdentity(profile.SourceDirectory) != identity)
             throw new SafetyException(L.T("作業元のフォルダーが入れ替わっています。自動処理を中止します。"));
-        var manifest = new Manifest(Guid.NewGuid(), profile.Id, DateTimeOffset.UtcNow, files);
+        var manifest = new Manifest(Guid.NewGuid(), profile.Id, DateTimeOffset.UtcNow, files, skipped.Length > 0 ? skipped : null);
         var temporary = PathSafety.Resolve(root, manifest.CaptureId.ToString("N") + ".tmp");
         string id;
         using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
@@ -185,7 +198,7 @@ internal sealed class SnapshotStore(BackupProfile profile)
             id = FileInventory.Hash(output);
         }
         File.Move(temporary, ManifestPath(id));
-        return new FolderSnapshot(id, manifest.CreatedUtc, files);
+        return new FolderSnapshot(id, manifest.CreatedUtc, files) { Skipped = skipped };
     }
 
     internal bool Delete(string id, CancellationToken token)

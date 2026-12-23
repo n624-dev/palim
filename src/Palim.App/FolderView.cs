@@ -152,7 +152,7 @@ internal static class FolderView
             {
                 if (mine != version) return;
                 copied.Severity = InfoBarSeverity.Error;
-                copied.Title = error.Message;
+                copied.Title = CopyError.Describe(error, location: CopyLocation.Source);
                 copied.Message = "";
             }
         }

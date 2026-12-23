@@ -72,7 +72,8 @@ internal static class HomeViews
                 all.Any(s => s.Health == FolderHealth.Restoring) ? (FolderHealth.Restoring, L.T("復元の途中です"), "") :
                 paused == all.Count ? (FolderHealth.Paused, L.T("一時停止中"), "") :
                 paused > 0 ? (FolderHealth.Paused, L.T("一部が一時停止中"), L.F($"{all.Count}フォルダー中 {paused}つを止めています。")) :
-                (FolderHealth.UpToDate, L.T("すべて最新です"), L.F($"{all.Count}フォルダー"));
+                (FolderHealth.UpToDate, L.T("すべて最新です"), all.Sum(s => s.PendingCount) is var waiting and > 0
+                    ? L.F($"使用中の{waiting}件は閉じたあとコピーします") : L.F($"{all.Count}フォルダー"));
             mark.Show(health);
             title.Text = head;
             detail.Text = text;
@@ -91,7 +92,7 @@ internal static class HomeViews
             if (session.Health == FolderHealth.NotReady) window.Run(session.InitializeAndStartAsync);
             else if (session.Status?.Mode == BackupMode.NeedsReview) window.Run(() => KeepComputerVersionAsync(window, session));
             else if (HeldForReview(session)) window.Run(() => ReviewMassChangeAsync(window, session));
-            else if (ShowsPending(session)) window.Run(() => ShowPendingAsync(window, session));
+            else if (NeedsPendingLook(session)) window.Run(() => ShowPendingAsync(window, session));
             else RestoreView.Open(window, session);
         };
         void Update()
@@ -100,7 +101,7 @@ internal static class HomeViews
                 : session.Status?.Mode == BackupMode.NeedsReview ? L.T("確認して続ける")
                 : HeldForReview(session) ? L.T("変更を確認")
                 : session.Status?.Mode == BackupMode.Restoring ? L.T("復元を続ける")
-                : ShowsPending(session) ? L.T("保留を見る") : L.T("ファイルを戻す");
+                : NeedsPendingLook(session) ? L.T("保留を見る") : L.T("ファイルを戻す");
             button.IsEnabled = session.Status != null;
         }
         return (button, Update);
@@ -141,8 +142,9 @@ internal static class HomeViews
         await window.ShowListAsync(L.T("問題が見つかりました"), lines);
     }
 
-    private static bool ShowsPending(FolderSession session) =>
-        session.PendingCount > 0 && session.Status?.Mode is BackupMode.Running or BackupMode.Stopped;
+    // Files still waiting quietly leave the main button alone; the menu lists them.
+    private static bool NeedsPendingLook(FolderSession session) => session.PendingCount > 0
+        && session.Health == FolderHealth.NeedsAttention && session.Status?.Mode is BackupMode.Running or BackupMode.Stopped;
 
     private static Task ShowPendingAsync(MainWindow window, FolderSession session) =>
         window.ShowListAsync(session.LastSuccessfulScanUtc is { } at

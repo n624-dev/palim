@@ -119,7 +119,7 @@ public sealed class RestoreReceipt
     public bool Completed { get; set; }
 }
 
-public sealed class SafetyException(string message) : IOException(message);
+public class SafetyException(string message) : IOException(message);
 
 public static class JsonFiles
 {

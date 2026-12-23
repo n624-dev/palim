@@ -75,7 +75,7 @@ internal static class RestoreView
         var grid = new Grid { Padding = new Thickness(32, 12, 32, 20), RowSpacing = 10, MaxWidth = 760 };
         UIElement[] rows =
         [
-            Ui.Text(L.F($"{session.Name}: 戻すファイルにチェックしてください"), "Title"),
+            Ui.Heading(session, Ui.Text(L.F($"{session.FolderName}: 戻すファイルにチェックしてください"), "Title")),
             Ui.Text(L.T("前の版は、同期サービスのバージョン履歴（OneDrive など）でコピー先を戻してから選びます。"), "Sub"),
             Ui.Columns(8, (search, 0), (deletedOnly, -1), (menu, -1)), Ui.Card(list), Ui.Columns(8, (from, 0), (change, -1)),
             Ui.Columns(8, (back, -1), (new Grid(), 0), (finish, -1), (apply, -1))

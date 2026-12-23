@@ -83,7 +83,7 @@ public sealed class AppModel
             foreach (var session in Sessions.ToArray())
             {
                 try { if (!session.IsRunning && session.ShouldResume()) await session.StartAsync(); }
-                catch (Exception error) { failed = true; Write(L.F($"{session.Name}: 再開できません（{attempt}/5）: {error.Message}")); }
+                catch (Exception error) { failed = true; Write(L.F($"{session.Name}: 再開できません（{attempt}/5）: {CopyError.Describe(error)}")); Write(error.Message); }
             }
             Changed?.Invoke();
             if (!failed) return;

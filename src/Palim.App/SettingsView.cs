@@ -44,8 +44,19 @@ internal static class SettingsView
             });
         };
 
+        // The items follow the order of InUseWarning.
+        var inUse = new ComboBox { Header = L.T("使用中のファイルの警告"), MinWidth = 200 };
+        foreach (var label in new[] { L.T("すぐに警告"), L.T("1時間後"), L.T("8時間後"), L.T("24時間後（初期値）"), L.T("3日後"), L.T("警告しない") })
+            inUse.Items.Add(label);
+        inUse.SelectedIndex = (int)window.Model.Catalog.InUseWarning;
+        inUse.SelectionChanged += (_, _) => window.Run(() =>
+        {
+            window.Model.Catalog.InUseWarning = (InUseWarning)inUse.SelectedIndex;
+            return Task.CompletedTask;
+        });
+
         window.Show(Ui.Scroll(Ui.Stack(14, Ui.Text(L.T("設定"), "Title"), Ui.Card(layout), Ui.Card(autostart),
-            Ui.Card(sensitivity), Ui.Card(Retention(window)), Ui.Card(mcp),
+            Ui.Card(sensitivity), Ui.Card(inUse), Ui.Card(Retention(window)), Ui.Card(mcp),
             Ui.Button(L.T("戻る"), window.ShowHome))));
     }
 

@@ -104,8 +104,13 @@ internal static class Ui
         return holder;
     }
 
+    /// <summary>A screen title for one folder. A shared name gets its destination on a second line.</summary>
+    public static FrameworkElement Heading(FolderSession session, TextBlock title) =>
+        session.Name == session.FolderName ? title : Stack(2, title, PathText(session.Profile.BackupDirectory, "Sub"));
+
     public static string Describe(FolderSession session) => session.Health switch
     {
+        FolderHealth.UpToDate when session.PendingCount > 0 => FolderSession.WaitingText(session.PendingCount),
         FolderHealth.Copying when session.Progress is { Total: > 0 } p => L.F($"コピー中 {Math.Min(p.Done + 1, p.Total)} / {p.Total}"),
         FolderHealth.Copying => L.T("確認中…"),
         FolderHealth.UpToDate => session.Status!.LastScanUtc is { } at
