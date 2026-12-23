@@ -35,7 +35,7 @@ Download the file for your PC from [Releases](https://github.com/n624-dev/palim/
 | PC | File |
 |---|---|
 | Most Windows PCs | `palim-<version>-x64-Setup.exe` |
-| Windows on Arm (not tested on real hardware) | `palim-<version>-arm64-Setup.exe` |
+| Windows on Arm (checked in CI, not on a physical PC of our own) | `palim-<version>-arm64-Setup.exe` |
 
 - Windows 10 1809 or later. No administrator rights needed; runtimes are included.
 - The installer is not signed. If Windows warns you, choose "More info", then "Run anyway". You can check the download against `SHA256SUMS.txt` in the same release.
@@ -55,7 +55,7 @@ The mark on the tray icon shows the state: a green check for up to date, blue ar
 
 Any ordinary folder works, except the top of a drive or a share. A folder on a network share works both as `\\server\share\folder` and through a mapped drive such as `Z:`.
 
-Copying and restoring have been tested with OneDrive and a network share. Disconnection of a share, other sync folders such as Dropbox, and external drives have not.
+Copying and restoring have been tested with OneDrive and a network share. Disconnecting a share and removing a drive are checked in CI with simulations such as virtual disks. Other sync folders such as Dropbox, and physical external drives, have not been tested.
 
 ### Files in use and warnings
 
