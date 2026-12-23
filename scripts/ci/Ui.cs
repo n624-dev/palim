@@ -115,7 +115,10 @@ partial class Smoke
 
             using (File.Open(Combine(Source, "busy.txt"), FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                Find("保留を見る");
+                // A file in use waits quietly: the home stays green and says how many wait.
+                Find(string.Format(T("使用中の{0}件は閉じたあとコピーします"), 1));
+                Find("すべて最新です");
+                Shot("waiting");
                 Menu("保留を見る");
                 Find("#CloseButton");
                 Shot("pending");

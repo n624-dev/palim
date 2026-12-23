@@ -73,6 +73,7 @@ partial class Smoke
         Attempt("empty");
         CloseApp();
         Seed();
+        new FolderCatalog(Data).InUseWarning = InUseWarning.Immediately; // So the warning icon shows at once.
         Launch();
         Attempt("ready");
         Cli("pause", id);
