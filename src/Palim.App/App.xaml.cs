@@ -11,6 +11,6 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         Window = new MainWindow();
-        Window.Start(background);
+        _ = Window.StartAsync(background);
     }
 }

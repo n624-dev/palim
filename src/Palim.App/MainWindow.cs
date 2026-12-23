@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Palim.Core;
+using System.Text.Json;
 
 namespace Palim.App;
 
@@ -19,8 +20,10 @@ public sealed class MainWindow : Window
     private bool closing;
     private bool trayHintShown;
     private readonly Tray tray;
+    private readonly CancellationTokenSource startup = new();
+    private CommandPipe? commands;
     private readonly HashSet<string> announced = [];
-    public AppModel Model { get; }
+    public AppModel Model { get; private set; } = null!;
 
     public MainWindow()
     {
@@ -34,58 +37,100 @@ public sealed class MainWindow : Window
         SystemBackdrop = new MicaBackdrop();
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(bar);
+        // Windows can change its colors while the app runs; its own window buttons do not follow by themselves.
+        void MatchButtons() => AppWindow.TitleBar.PreferredTheme = root.ActualTheme == ElementTheme.Dark ? TitleBarTheme.Dark : TitleBarTheme.Light;
+        root.ActualThemeChanged += (_, _) => MatchButtons();
+        root.Loaded += (_, _) => MatchButtons();
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "app.ico"));
-        var scale = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)) / 96.0;
-        AppWindow.Resize(new Windows.Graphics.SizeInt32((int)(900 * scale), (int)(680 * scale)));
+        SizeToScreen(WinRT.Interop.WindowNative.GetWindowHandle(this));
 
-        Model = new AppModel(Program.DataDirectory, action => DispatcherQueue.TryEnqueue(() => action()));
-        Model.Changed += QueueRefresh;
-        Model.Changed += UpdateTray;
         AppWindow.Closing += OnClosing;
 
-        tray = new Tray(WinRT.Interop.WindowNative.GetWindowHandle(this), Path.Combine(AppContext.BaseDirectory, "app.ico"));
+        tray = new Tray(WinRT.Interop.WindowNative.GetWindowHandle(this), AppContext.BaseDirectory);
         tray.Open += BringForward;
         tray.Menu = TrayMenu;
         // Never hold up shutdown; give an in-flight copy a moment to finish.
-        tray.SessionEnding += () => Task.Run(Model.ShutdownAsync).Wait(TimeSpan.FromSeconds(4));
+        tray.SessionEnding += () =>
+        {
+            if (commands != null) Task.Run(Model.ShutdownAsync).Wait(TimeSpan.FromSeconds(4));
+        };
+    }
+
+    private Task<JsonElement> HandleCommandAsync(BackupCommand command)
+    {
+        var done = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!DispatcherQueue.TryEnqueue(async () =>
+        {
+            if (busy || commands == null) { done.SetException(new SafetyException(L.T("処理中です。"))); return; }
+            var sessions = Model.Sessions.ToArray();
+            await RunAsync(async () =>
+            {
+                try { done.SetResult(await Task.Run(() => command.RunAsync(Model.Catalog, sessions))); }
+                catch (Exception error) { done.SetException(error); }
+            });
+            UpdateTray();
+        })) done.SetException(new SafetyException(L.T("処理中です。")));
+        return done.Task;
     }
 
     private IReadOnlyList<(string, Action)> TrayMenu()
     {
         var entries = new List<(string, Action)> { (L.T("開く"), BringForward) };
-        if (!busy && Model.Sessions.Any(s => s.IsRunning))
+        if (commands != null && !busy && Model.Sessions.Any(s => s.IsRunning))
             entries.Add((L.T("すべて一時停止"), () => Run(async () => { foreach (var s in Model.Sessions.Where(s => s.IsRunning).ToArray()) await s.PauseAsync(); })));
-        else if (!busy && Model.Sessions.Any(s => s.Status is { Initialized: true, Mode: BackupMode.Stopped }))
-            entries.Add((L.T("すべて再開"), () => Run(async () => { foreach (var s in Model.Sessions.Where(s => s.Status is { Initialized: true, Mode: BackupMode.Stopped }).ToArray()) await s.StartAsync(); })));
+        else if (commands != null && !busy && Model.Sessions.Any(HomeViews.CanResume))
+            entries.Add((L.T("すべて再開"), () => Run(async () => { foreach (var s in Model.Sessions.Where(HomeViews.CanResume).ToArray()) await s.StartAsync(); })));
         entries.Add((L.T("終了"), RequestExit));
         return entries;
     }
 
+    private const string HeldKey = ":mass";
+
     private void UpdateTray()
     {
         var health = Model.Sessions.Select(s => s.Health).ToArray();
-        tray.SetTip("Palim: " + (health.Length == 0 ? L.T("未設定")
-            : health.Any(h => h is FolderHealth.NeedsAttention or FolderHealth.NotReady) ? L.T("確認が必要です")
-            : health.Contains(FolderHealth.Copying) ? L.T("コピー中")
-            : health.All(h => h == FolderHealth.UpToDate) ? L.T("すべて最新です") : L.T("一時停止中")));
+        var (icon, text) = health.Length == 0 ? ("app.ico", L.T("未設定"))
+            : health.Any(h => h is FolderHealth.NeedsAttention or FolderHealth.NotReady) ? ("tray-warn.ico", L.T("確認が必要です"))
+            : health.Contains(FolderHealth.Copying) ? ("tray-copy.ico", L.T("コピー中"))
+            : health.All(h => h == FolderHealth.UpToDate) ? ("tray-ok.ico", L.T("すべて最新です"))
+            : ("tray-pause.ico", L.T("一時停止中"));
+        tray.SetState(icon, "Palim: " + text);
         foreach (var session in Model.Sessions)
         {
+            if (session.MassChange == null) announced.Remove(session.Profile.Id + HeldKey);
+            else if (announced.Add(session.Profile.Id + HeldKey))
+                tray.Notify(L.F($"{session.Name}: 大量の変更を検出し、コピーを止めました。"));
             if (session.Status?.Mode != BackupMode.NeedsReview) announced.Remove(session.Profile.Id);
             else if (announced.Add(session.Profile.Id))
                 tray.Notify(L.F($"{session.Name}: コピー先の変更を検出し、上書きを止めました。"));
         }
     }
 
-    public void Start(bool background)
+    public async Task StartAsync(bool background)
     {
-        ShowHome();
+        working.Visibility = Visibility.Visible;
         if (!background) Activate();
+        try
+        {
+            // A standalone command releases its folder locks before releasing commands.lock.
+            commands = await CommandPipe.StartAsync(Program.DataDirectory, HandleCommandAsync, startup.Token);
+            Model = new AppModel(Program.DataDirectory, action => DispatcherQueue.TryEnqueue(() => action()));
+            Model.Changed += QueueRefresh;
+            Model.Changed += UpdateTray;
+        }
+        catch (OperationCanceledException) when (startup.IsCancellationRequested) { return; }
+        catch (Exception error)
+        {
+            var listener = commands;
+            commands = null;
+            if (listener != null) await listener.DisposeAsync();
+            Show(new TextBlock { Text = error.Message, TextWrapping = TextWrapping.Wrap });
+            tray.Notify(error.Message);
+            return;
+        }
+        finally { working.Visibility = Visibility.Collapsed; }
+        ShowHome();
         UpdateTray();
-        _ = ResumeAsync();
-    }
-
-    private async Task ResumeAsync()
-    {
         await Model.ResumeAsync();
         UpdateTray();
         if (Model.Sessions.Any(s => !s.IsRunning && s.ShouldResume()))
@@ -120,7 +165,10 @@ public sealed class MainWindow : Window
         catch (Exception error)
         {
             Model.Write(L.T("処理を中止しました: ") + error.Message);
-            await AlertAsync(L.T("処理を中止しました"), error.Message);
+            // File errors are explained; the original text stays in the log above.
+            var shown = error is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception
+                ? CopyError.Describe(error) : error.Message;
+            await AlertAsync(L.T("処理を中止しました"), shown);
         }
         finally
         {
@@ -178,8 +226,14 @@ public sealed class MainWindow : Window
         }
         busy = true;
         host.IsEnabled = false;
-        try { await Model.ShutdownAsync(); }
-        catch (Exception error) { Model.Write(error.Message); }
+        startup.Cancel();
+        if (commands != null)
+        {
+            try { await commands.DisposeAsync(); }
+            catch (Exception error) { Model.Write(error.Message); }
+            try { await Model.ShutdownAsync(); }
+            catch (Exception error) { Model.Write(error.Message); }
+        }
         closing = true;
         tray.Dispose();
         Close();
@@ -195,6 +249,39 @@ public sealed class MainWindow : Window
         trayHintShown = true;
         tray.Notify(L.T("タスクトレイに常駐しています。終了はアイコンの右クリックから行います。"));
     }
+
+    /// <summary>900×680 at the screen's scale, but never larger than or outside the area above the taskbar.</summary>
+    private void SizeToScreen(IntPtr window)
+    {
+        var monitor = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+        if (!GetMonitorInfo(MonitorFromWindow(window, 2 /* nearest */), ref monitor))
+        {
+            var (wide, tall) = WindowPlacement.Size(GetDpiForWindow(window));
+            AppWindow.Resize(new Windows.Graphics.SizeInt32(wide, tall));
+            return;
+        }
+        var work = monitor.Work;
+        var (x, y, width, height) = WindowPlacement.Fit(GetDpiForWindow(window), AppWindow.Position.X, AppWindow.Position.Y,
+            work.Left, work.Top, work.Right, work.Bottom);
+        AppWindow.MoveAndResize(new Windows.Graphics.RectInt32(x, y, width, height));
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfo
+    {
+        public int Size;
+        public Rect Monitor, Work;
+        public uint Flags;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr window, uint flags);
+
+    [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")]
+    private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
 
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr window);

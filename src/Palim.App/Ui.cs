@@ -84,8 +84,37 @@ internal static class Ui
         return path;
     }
 
+    /// <summary>A path on one line that loses its middle when the space is short; the tooltip has all of it.</summary>
+    public static FrameworkElement PathText(string path, string? style = null, string? tooltip = null)
+    {
+        var shown = ShortPath(path);
+        var block = new TextBlock { Text = shown, TextWrapping = TextWrapping.NoWrap, TextTrimming = TextTrimming.CharacterEllipsis };
+        ToolTipService.SetToolTip(block, tooltip ?? path);
+        // The holder takes the column's width, which does not change with the text inside it.
+        var holder = new Grid { Children = { block } };
+        var probe = new TextBlock();
+        if (style != null) block.Style = probe.Style = Style(style);
+        probe.TextWrapping = TextWrapping.NoWrap;
+        holder.SizeChanged += (_, args) => block.Text = Core.PathText.ShortenMiddle(shown, candidate =>
+        {
+            probe.Text = candidate;
+            probe.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
+            return probe.DesiredSize.Width <= args.NewSize.Width;
+        });
+        return holder;
+    }
+
+    /// <summary>One line of a pending list. Most reasons already name the file.</summary>
+    public static string Pending(PendingFile file) => file.Reason.Contains(file.RelativePath, StringComparison.OrdinalIgnoreCase)
+        ? file.Reason : $"{file.RelativePath} — {file.Reason}";
+
+    /// <summary>A screen title for one folder. A shared name gets its destination on a second line.</summary>
+    public static FrameworkElement Heading(FolderSession session, TextBlock title) =>
+        session.Name == session.FolderName ? title : Stack(2, title, PathText(session.Profile.BackupDirectory, "Sub"));
+
     public static string Describe(FolderSession session) => session.Health switch
     {
+        FolderHealth.UpToDate when session.PendingCount > 0 => FolderSession.WaitingText(session.PendingCount),
         FolderHealth.Copying when session.Progress is { Total: > 0 } p => L.F($"コピー中 {Math.Min(p.Done + 1, p.Total)} / {p.Total}"),
         FolderHealth.Copying => L.T("確認中…"),
         FolderHealth.UpToDate => session.Status!.LastScanUtc is { } at

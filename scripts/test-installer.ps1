@@ -1,14 +1,15 @@
 param(
     [Parameter(Mandatory)][string]$Version,
+    [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [string]$OutputDir = 'artifacts/release'
 )
-# Installs, updates, moves and uninstalls the x64 build. It changes the current user's registry,
+# Installs, updates, moves and uninstalls one build. It changes the current user's registry,
 # so it runs only on a disposable CI runner.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ($env:CI -ne 'true') { throw 'Run this only on a CI runner.' }
 $root = Split-Path $PSScriptRoot
-$setup = Join-Path ([IO.Path]::GetFullPath($OutputDir, $root)) "palim-$Version-x64-Setup.exe"
+$setup = Join-Path ([IO.Path]::GetFullPath($OutputDir, $root)) "palim-$Version-$Arch-Setup.exe"
 $work = Join-Path $env:RUNNER_TEMP ('installer-test-' + [guid]::NewGuid().ToString('N'))
 $first = Join-Path $work 'first install'
 $second = Join-Path $work 'second install'
@@ -26,7 +27,7 @@ function Run([string]$Path, [string[]]$Arguments) {
     if (-not $process.WaitForExit(180000)) { throw "Timed out: $Path" }
     Assert ($process.ExitCode -eq 0) "Exit code $($process.ExitCode): $Path"
 }
-function Install([string]$Directory) { Run $setup @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/DIR=`"$Directory`"", "/LOG=`"$work\setup.log`"") }
+function Install([string]$Directory) { Run $setup @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/RESTARTEXITCODE=3010', '/SP-', "/DIR=`"$Directory`"", "/LOG=`"$work\setup.log`"") }
 function Start-Resident([string]$Directory) {
     $process = Start-Process -FilePath "$Directory\$exeName" -ArgumentList '--background' -PassThru
     Start-Sleep -Seconds 5
@@ -51,8 +52,25 @@ Assert ((Startup) -eq (Command $first)) 'Startup was not moved to the installed 
 
 # Reinstall over a running app.
 $running = Start-Resident $first
+Run "$first\palim-cli.exe" @('status', '--json')
 Install $first
 Assert ($running.WaitForExit(10000)) 'Reinstall did not close the running app.'
+
+# Reinstall while an AI tool keeps the command line's MCP server open. It gets its own hidden console:
+# closing it must not reach this script. A pending restart would end setup with 3010.
+$running = Start-Resident $first
+$info = [Diagnostics.ProcessStartInfo]::new("$first\palim-cli.exe", 'mcp')
+$info.UseShellExecute = $false
+$info.CreateNoWindow = $true
+$info.RedirectStandardInput = $true
+$info.RedirectStandardOutput = $true
+$mcp = [Diagnostics.Process]::Start($info)
+$mcp.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"ping"}')
+Assert ($mcp.StandardOutput.ReadLine() -match '"result"') 'The MCP server did not answer.'
+Install $first
+Assert ($running.WaitForExit(10000)) 'Reinstall beside an MCP server did not close the running app.'
+Assert ($mcp.WaitForExit(10000)) 'The MCP server still runs from the replaced files.'
+Run "$first\palim-cli.exe" @('status', '--json')
 
 # Move to another folder while running.
 $running = Start-Resident $first
@@ -75,4 +93,4 @@ Assert (-not (Test-Path -LiteralPath "$second\$exeName")) 'The executable remain
 Assert (-not (Test-Path -LiteralPath $shortcut)) 'The shortcut remains after uninstall.'
 Assert ($null -eq (Startup)) 'Startup registration remains after uninstall.'
 Assert (Test-Path -LiteralPath $marker) 'Uninstall removed user data.'
-Write-Output 'Verified install, reinstall, folder move, startup migration and uninstall with a running app.'
+Write-Output 'Verified install, reinstall, reinstall beside an MCP server, folder move, startup migration and uninstall with a running app.'

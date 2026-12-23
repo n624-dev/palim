@@ -55,13 +55,17 @@ public sealed class BackupWorker(BackupEngine engine) : IAsyncDisposable
         catch (ObjectDisposedException) { }
     }
 
+    internal static int RetrySeconds(int interval, IReadOnlyList<PendingFile> files, DateTimeOffset now) =>
+        files.Any(file => now - file.SinceUtc < TimeSpan.FromMinutes(5)) ? Math.Min(interval, 15) : interval;
+
     private async Task RunAsync(CancellationToken token)
     {
         while (!token.IsCancellationRequested)
         {
             try
             {
-                var notified = await wake.WaitAsync(TimeSpan.FromSeconds(engine.Profile.ScanIntervalSeconds), token);
+                var seconds = RetrySeconds(engine.Profile.ScanIntervalSeconds, engine.Status.PendingFiles, DateTimeOffset.UtcNow);
+                var notified = await wake.WaitAsync(TimeSpan.FromSeconds(seconds), token);
                 if (notified)
                 {
                     var deadline = DateTimeOffset.UtcNow.AddSeconds(30);
@@ -75,10 +79,24 @@ public sealed class BackupWorker(BackupEngine engine) : IAsyncDisposable
                 StatusChanged?.Invoke();
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
+            catch (SourceRestoringException error)
+            {
+                LastError = CopyError.Describe(error);
+                StatusChanged?.Invoke();
+                await Task.Delay(TimeSpan.FromSeconds(1), token);
+                Signal();
+            }
             catch (Exception error)
             {
-                LastError = error.Message;
-                Message?.Invoke(L.T("処理を保留しました: ") + error.Message);
+                if (engine.Status.MassChange != null)
+                {
+                    LastError = null;
+                    StatusChanged?.Invoke();
+                    break;
+                }
+                LastError = CopyError.Describe(error, retrying: engine.Status.Mode == BackupMode.Running);
+                engine.LogError(error);
+                Message?.Invoke(L.T("処理を保留しました: ") + LastError);
                 StatusChanged?.Invoke();
                 if (engine.Status.Mode != BackupMode.Running) break;
                 await Task.Delay(TimeSpan.FromSeconds(15), token);

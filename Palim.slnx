@@ -1,5 +1,6 @@
 <Solution>
   <Project Path="src/Palim.Core/Palim.Core.csproj" />
+  <Project Path="src/Palim.Cli/Palim.Cli.csproj" />
   <Project Path="src/Palim.App/Palim.App.csproj" />
   <Project Path="tests/Palim.Tests/Palim.Tests.csproj" />
   <Project Path="tests/Palim.LiveTests/Palim.LiveTests.csproj" />

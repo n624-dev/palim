@@ -9,16 +9,19 @@ internal static class FolderView
 {
     public static void Add(MainWindow window) => Show(window, null);
     public static void Edit(MainWindow window, FolderSession session) => Show(window, session);
+    public static void AddDestination(MainWindow window, FolderSession session) => Show(window, null, session);
 
-    private static void Show(MainWindow window, FolderSession? existing)
+    private static void Show(MainWindow window, FolderSession? existing, FolderSession? from = null)
     {
         var editing = existing != null;
-        var filter = existing?.Profile.Filter ?? new FileFilter { ExcludedFolders = FileFilter.DefaultExcludedFolders };
+        var filter = (existing ?? from)?.Profile.Filter ?? new FileFilter { ExcludedFolders = FileFilter.DefaultExcludedFolders };
         var first = window.Model.Sessions.Count == 0;
         var oneDrive = Environment.GetEnvironmentVariable("OneDriveCommercial") ?? Environment.GetEnvironmentVariable("OneDrive");
 
-        var source = new TextBox { PlaceholderText = L.T(@"例: C:\Users\you\Documents\project"), IsReadOnly = editing, Text = existing?.Profile.SourceDirectory ?? "" };
+        var source = new TextBox { PlaceholderText = L.T(@"例: C:\Users\you\Documents\project"), IsReadOnly = editing || from != null, Text = (existing ?? from)?.Profile.SourceDirectory ?? "" };
         var destination = new TextBox { PlaceholderText = L.T("コピー先にする新しいフォルダー（OneDrive の中など）"), IsReadOnly = editing, Text = existing?.Profile.BackupDirectory ?? "" };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(source, "SourcePath");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(destination, "DestinationPath");
         var suggested = "";
         source.TextChanged += (_, _) =>
         {
@@ -34,12 +37,23 @@ internal static class FolderView
         mode.SelectedIndex = (int)filter.Mode;
         var extensions = new TextBox { Header = L.T("拡張子（空白で区切る）"), PlaceholderText = L.T("例: .exe .o"), Text = string.Join(' ', filter.Extensions) };
         var folders = new TextBox { Header = L.T("いつも除くフォルダー名（空白で区切る）"), Text = string.Join(' ', filter.ExcludedFolders) };
+        var presets = FileFilter.Presets
+            .Select(p => new CheckBox { Content = p.Name, Tag = p.Id, IsChecked = filter.EnabledPresets.Contains(p.Id) }).ToArray();
+        var gitignore = new CheckBox { Content = L.T(".gitignore に従う"), IsChecked = filter.UseGitIgnore };
+        var maxSize = new NumberBox
+        {
+            Header = L.T("サイズの上限（MB、空欄は無制限）"), Minimum = 1, Maximum = 1_000_000_000,
+            Value = filter.MaxFileSizeBytes is { } limit ? limit / 1048576.0 : double.NaN
+        };
         static string[] Split(string text) => text.Split([' ', ',', '、', '　', ';'], StringSplitOptions.RemoveEmptyEntries);
         FileFilter Current() => new()
         {
             Mode = (FilterMode)Math.Max(0, mode.SelectedIndex),
             Extensions = Split(extensions.Text).Select(FileFilter.NormalizeExtension).Where(e => e.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
-            ExcludedFolders = Split(folders.Text).Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
+            ExcludedFolders = Split(folders.Text).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
+            EnabledPresets = presets.Where(p => p.IsChecked == true).Select(p => (string)p.Tag).ToArray(),
+            UseGitIgnore = gitignore.IsChecked == true,
+            MaxFileSizeBytes = double.IsNaN(maxSize.Value) ? null : (long)(maxSize.Value * 1048576)
         };
 
         // The extensions that actually exist in the source, so they can be picked instead of typed.
@@ -84,12 +98,15 @@ internal static class FolderView
         var confirm = Ui.Button(editing ? L.T("この内容で保存") : L.T("この内容で始める"), () => { }, accent: true);
         confirm.MinWidth = 200;
         SourceSummary? summary = null;
+        var takeover = false;
         var version = 0;
 
         async void Recount()
         {
             var mine = ++version;
             summary = null;
+            takeover = false;
+            confirm.Content = editing ? L.T("この内容で保存") : L.T("この内容で始める");
             confirm.IsEnabled = false;
             var ready = source.Text.Trim().Length > 0 && destination.Text.Trim().Length > 0;
             title.Text = ready ? L.T("このバックアップで大丈夫ですか？") : L.T("どのフォルダーをバックアップしますか？");
@@ -102,13 +119,15 @@ internal static class FolderView
             if (mine != version) return;
             try
             {
-                var (from, to, chosen) = (source.Text, destination.Text, Current());
-                var (counted, existingFiles) = await Task.Run(() =>
+                var (origin, to, chosen) = (source.Text, destination.Text, Current());
+                var (counted, existingFiles, owned) = await Task.Run(() =>
                 {
-                    if (!editing) window.Model.Catalog.Propose(from, to, chosen);
-                    var result = SourceSummary.Read(from, chosen);
+                    var proposed = editing ? null : window.Model.Catalog.Propose(origin, to, chosen);
+                    var result = SourceSummary.Read(origin, chosen);
                     var occupied = !editing && Directory.Exists(to) && Directory.EnumerateFileSystemEntries(to).Any();
-                    return (result, occupied);
+                    // A destination another PC (or a forgotten entry) wrote to can be taken over.
+                    var other = proposed != null && window.Model.Catalog.DetectTakeover(to) is { } owner && owner.ProfileId != proposed.Id;
+                    return (result, occupied, other);
                 });
                 if (mine != version) return;
                 summary = counted;
@@ -120,12 +139,20 @@ internal static class FolderView
                 skipped.Visibility = counted.Excluded.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
                 skipped.Title = L.F($"コピーしない: {counted.Excluded.Count}ファイル");
                 confirm.IsEnabled = counted.Included.Count > 0;
+                if (owned)
+                {
+                    takeover = confirm.IsEnabled = true;
+                    confirm.Content = L.T("バックアップを引き継ぐ");
+                    copied.Severity = InfoBarSeverity.Warning;
+                    copied.Title = L.T("このコピー先は別のバックアップで使われていました。");
+                    copied.Message = "";
+                }
             }
             catch (Exception error)
             {
                 if (mine != version) return;
                 copied.Severity = InfoBarSeverity.Error;
-                copied.Title = error.Message;
+                copied.Title = CopyError.Describe(error, location: CopyLocation.Source);
                 copied.Message = "";
             }
         }
@@ -140,6 +167,8 @@ internal static class FolderView
         extensions.TextChanged += (_, _) => Recount();
         folders.TextChanged += (_, _) => Recount();
         mode.SelectionChanged += (_, _) => Recount();
+        foreach (var box in presets.Append(gitignore)) box.Click += (_, _) => Recount();
+        maxSize.ValueChanged += (_, _) => Recount();
 
         Border FolderCard(string label, TextBox input)
         {
@@ -150,6 +179,11 @@ internal static class FolderView
 
         confirm.Click += (_, _) => window.Run(async () =>
         {
+            if (takeover)
+            {
+                await TakeOverAsync(window, source.Text, destination.Text, Current());
+                return;
+            }
             if (editing) await existing!.ChangeFilterAsync(Current());
             else await window.Model.AddAsync(source.Text, destination.Text, Current());
             window.ShowHome();
@@ -162,7 +196,7 @@ internal static class FolderView
         {
             Header = L.T("コピーするファイルの指定"), IsExpanded = editing,
             HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            Content = Ui.Stack(10, mode, extensions, folders, found)
+            Content = Ui.Stack(10, [mode, extensions, folders, .. presets, gitignore, maxSize, found])
         };
         var arrow = Ui.Icon("\uE74B", 18);
         window.Show(Ui.Scroll(Ui.Stack(10, title, FolderCard(L.T("このPC"), source), arrow,
@@ -170,6 +204,28 @@ internal static class FolderView
         Recount();
     }
 
-    private static string Size(long bytes) => bytes == 0 ? "0 KB" : bytes < 1024 * 1024 ? $"{Math.Max(1, bytes / 1024)} KB"
+    private static async Task TakeOverAsync(MainWindow window, string source, string destination, FileFilter filter)
+    {
+        var catalog = window.Model.Catalog;
+        var preview = await catalog.PreviewTakeoverAsync(source, destination, filter);
+        if (preview.Conflicts.Count > 0)
+        {
+            await window.ShowListAsync(L.T("内容が違うため引き継げません"), preview.Conflicts);
+            // The missing files can still be brought back; ownership stays where it is.
+            if (preview.ToRestore.Count > 0 && await window.AskAsync(L.T("ないファイルだけ戻しますか？"),
+                    L.F($"{preview.ToRestore.Count} 件を作業元へ戻します。引き継ぎはしません。"), L.T("戻す")))
+                await catalog.ApplyTakeoverAsync(preview, true);
+            return;
+        }
+        if (!await window.AskAsync(L.T("このバックアップを引き継ぎますか？"),
+                L.F($"{preview.ToRestore.Count} 件を作業元へ戻します。同じ内容のファイルは {preview.Identical.Count} 件です。元のPCからのコピーは止めてください。"),
+                L.T("引き継ぐ"))) return;
+        var profile = await catalog.ApplyTakeoverAsync(preview, preview.ToRestore.Count > 0)
+            ?? throw new SafetyException(L.T("引き継ぎの確認後に変更がありました。もう一度確認してください。"));
+        await window.Model.Attach(profile).StartAsync();
+        window.ShowHome();
+    }
+
+    internal static string Size(long bytes) => bytes == 0 ? "0 KB" : bytes < 1024 * 1024 ? $"{Math.Max(1, bytes / 1024)} KB"
         : bytes < 1024L * 1024 * 1024 ? $"{bytes / 1048576.0:0.0} MB" : $"{bytes / 1073741824.0:0.0} GB";
 }
