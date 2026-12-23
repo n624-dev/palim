@@ -203,10 +203,9 @@ internal static class HomeViews
         var mark = new StatusMark(22);
         var detail = Ui.Text("", "Sub");
         var (main, updateMain) = MainAction(window, session);
-        var target = Ui.Text("→ " + Ui.ShortPath(session.Profile.BackupDirectory), "Sub");
-        target.TextTrimming = TextTrimming.CharacterEllipsis;
-        target.TextWrapping = TextWrapping.NoWrap;
-        ToolTipService.SetToolTip(target, $"{session.Profile.SourceDirectory}\n→ {session.Profile.BackupDirectory}");
+        // Cut in the middle: two destinations often differ only at the end.
+        var target = Ui.Columns(4, (Ui.Text("→", "Sub"), -1), (Ui.PathText(session.Profile.BackupDirectory, "Sub",
+            $"{session.Profile.SourceDirectory}\n→ {session.Profile.BackupDirectory}"), 0));
         var card = Ui.Card(Ui.Columns(14, (mark, -1),
             (Ui.Stack(2, Ui.Text(session.FolderName, "BodyStrongTextBlockStyle"), detail, target), 0),
             (Ui.Row(8, main, Menu(window, session)), -1)));
