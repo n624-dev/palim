@@ -37,8 +37,7 @@ public sealed class MainWindow : Window
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(bar);
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "app.ico"));
-        var scale = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)) / 96.0;
-        AppWindow.Resize(new Windows.Graphics.SizeInt32((int)(900 * scale), (int)(680 * scale)));
+        SizeToScreen(WinRT.Interop.WindowNative.GetWindowHandle(this));
 
         Model = new AppModel(Program.DataDirectory, action => DispatcherQueue.TryEnqueue(() => action()));
         Model.Changed += QueueRefresh;
@@ -224,6 +223,42 @@ public sealed class MainWindow : Window
         trayHintShown = true;
         tray.Notify(L.T("タスクトレイに常駐しています。終了はアイコンの右クリックから行います。"));
     }
+
+    /// <summary>900×680 at the screen's scale, but never larger than or outside the area above the taskbar.</summary>
+    private void SizeToScreen(IntPtr window)
+    {
+        var scale = GetDpiForWindow(window) / 96.0;
+        int width = (int)(900 * scale), height = (int)(680 * scale);
+        var monitor = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+        if (!GetMonitorInfo(MonitorFromWindow(window, 2 /* nearest */), ref monitor))
+        {
+            AppWindow.Resize(new Windows.Graphics.SizeInt32(width, height));
+            return;
+        }
+        var work = monitor.Work;
+        width = Math.Min(width, work.Right - work.Left);
+        height = Math.Min(height, work.Bottom - work.Top);
+        var x = Math.Clamp(AppWindow.Position.X, work.Left, work.Right - width);
+        var y = Math.Clamp(AppWindow.Position.Y, work.Top, work.Bottom - height);
+        AppWindow.MoveAndResize(new Windows.Graphics.RectInt32(x, y, width, height));
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfo
+    {
+        public int Size;
+        public Rect Monitor, Work;
+        public uint Flags;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr window, uint flags);
+
+    [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")]
+    private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
 
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr window);
