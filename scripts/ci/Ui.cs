@@ -302,10 +302,19 @@ partial class Smoke
     static void Click(string key, ControlType? type = null, int index = 0)
     {
         Log("Click " + key);
-        var element = Find(key, type, index);
-        if (element.TryGetCurrentPattern(InvokePattern.Pattern, out var invoke)) ((InvokePattern)invoke).Invoke();
-        else if (element.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var expand)) ((ExpandCollapsePattern)expand).Expand();
-        else ((SelectionItemPattern)element.GetCurrentPattern(SelectionItemPattern.Pattern)).Select();
+        for (var attempt = 1; ; attempt++)
+        {
+            var element = Find(key, type, index);
+            try
+            {
+                if (element.TryGetCurrentPattern(InvokePattern.Pattern, out var invoke)) ((InvokePattern)invoke).Invoke();
+                else if (element.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var expand)) ((ExpandCollapsePattern)expand).Expand();
+                else ((SelectionItemPattern)element.GetCurrentPattern(SelectionItemPattern.Pattern)).Select();
+                break;
+            }
+            // A menu can replace its items while it opens. Look the control up again.
+            catch (ElementNotAvailableException) when (attempt < 3) { Thread.Sleep(450); }
+        }
         Thread.Sleep(450);
     }
 
