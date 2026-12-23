@@ -102,6 +102,7 @@ Use `palim-cli`, installed beside Palim. Run `palim-cli list` to find folder IDs
 ## Before you rely on it
 
 - **A finished copy is not a finished upload.** Check the sync state in your sync service.
+- **Making the copy online-only does not keep the space free.** Palim reads the copied files to detect changes made to them, so they are downloaded again.
 - Not every save is guaranteed to become a cloud version; retention depends on your sync service's settings.
 - Symbolic links and junctions are not supported.
 - Palim preserves file contents, not permissions or the state of a whole folder.
