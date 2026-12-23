@@ -4,6 +4,8 @@ public sealed partial class FolderCatalog
 {
     private volatile BackupProfile[] active = [];
 
+    internal IReadOnlyList<BackupProfile> ActiveProfiles => active;
+
     private void RefreshProfiles()
     {
         active = [.. data.Folders];

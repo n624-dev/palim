@@ -92,28 +92,15 @@ internal static class RestoreView
     /// <summary>One prepared restore from history or a snapshot, with the same confirmation and recovery copies.</summary>
     internal static async Task ApplyPreparedAsync(MainWindow window, FolderSession session, Func<Task<RestorePlan>> prepare)
     {
-        var running = session.IsRunning;
-        var entered = session.Status?.Mode != BackupMode.Restoring;
-        await session.BeginRestoreAsync();
-        var applying = false;
-        try
+        var receipt = await session.ApplyPreparedAsync(async () =>
         {
             var plan = await Task.Run(prepare);
-            if (!await window.AskAsync(L.F($"{plan.Items.Count}件を戻します。大丈夫ですか？"), Review(plan), L.T("退避して戻す"))) return;
-            applying = true;
-            var receipt = await Task.Run(() => session.Engine.ApplyRestoreAsync(plan));
-            window.Model.Write(L.F($"{session.Name}: 復元前のファイル: {receipt.OriginalDirectory}"));
-            if (receipt.Warning is { } warning) await window.AlertAsync(L.T("戻しました"), warning);
-        }
-        finally
-        {
-            // Cancelling leaves the folder as it was. A failed write stays in restore mode.
-            if (!applying && entered)
-            {
-                await Task.Run(() => session.Engine.CompleteRestoreAsync());
-                if (running) await session.StartAsync();
-            }
-        }
+            return await window.AskAsync(L.F($"{plan.Items.Count}件を戻します。大丈夫ですか？"), Review(plan), L.T("退避して戻す"))
+                ? plan : null;
+        });
+        if (receipt == null) return;
+        window.Model.Write(L.F($"{session.Name}: 復元前のファイル: {receipt.OriginalDirectory}"));
+        if (receipt.Warning is { } warning) await window.AlertAsync(L.T("戻しました"), warning);
         await FinishAsync(window, session);
     }
 

@@ -134,13 +134,8 @@ public sealed record BackupCommand(string Name, string? Folder = null, string? V
                 return new { scan.Copied, scan.RetainedDeleted, scan.CompletedUtc, engine.Status };
             case "restore":
                 var entry = await engine.VersionAsync(Version);
-                // A running scan may have entered review while we waited for the journal.
-                await session.PauseAsync();
-                if (engine.Status.Mode != BackupMode.Stopped || session.MassChange != null)
-                    throw new SafetyException(session.Problem ?? L.T("アプリで状態を確認してください。"));
-                await engine.BeginRestoreAsync();
-                var plan = await engine.PrepareHistoryRestoreAsync(entry);
-                var receipt = await engine.ApplyRestoreAsync(plan);
+                var receipt = (await session.ApplyPreparedAsync(async () =>
+                    await engine.PrepareHistoryRestoreAsync(entry), requireStopped: true))!;
                 try { await engine.CompleteRestoreAsync(); }
                 catch (Exception error)
                 {

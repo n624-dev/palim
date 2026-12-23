@@ -21,19 +21,39 @@ public sealed class CommandPipe : IAsyncDisposable
     }
 
     // Keep the lock for the entire listener lifetime, including while its only pipe is busy.
-    private static FileStream Claim(string directory)
+    private static FileStream? TryClaim(string directory)
     {
         var path = Path.Combine(PathSafety.Normalize(directory), "commands.lock");
         PathSafety.EnsureSingleLinkForWrite(path);
         Directory.CreateDirectory(directory);
         try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
-        catch (IOException) { throw new SafetyException(L.T("処理中です。しばらくしてから再試行してください。")); }
+        catch (IOException error) when ((error.HResult & 0xffff) == (OperatingSystem.IsWindows() ? 32 : 11))
+        {
+            return null; // Sharing violation (EAGAIN on Linux).
+        }
+    }
+
+    private static FileStream Claim(string directory) =>
+        TryClaim(directory) ?? throw new SafetyException(L.T("処理中です。しばらくしてから再試行してください。"));
+
+    public static async Task<CommandPipe> StartAsync(string directory, Func<BackupCommand, Task<JsonElement>> handle,
+        CancellationToken token = default)
+    {
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            if (TryClaim(directory) is { } file) return new CommandPipe(directory, handle, file);
+            await Task.Delay(500, token);
+        }
     }
 
     public CommandPipe(string directory, Func<BackupCommand, Task<JsonElement>> handle)
+        : this(directory, handle, Claim(directory)) { }
+
+    private CommandPipe(string directory, Func<BackupCommand, Task<JsonElement>> handle, FileStream file)
     {
         var name = Name(directory);
-        presence = Claim(directory);
+        presence = file;
         listener = ListenAsync(name, handle, stop.Token);
     }
 

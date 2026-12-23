@@ -8,6 +8,104 @@ Directory.CreateDirectory(root);
 var failures = new List<string>();
 var tests = new (string Name, Func<Task> Run)[]
 {
+    ("App startup waits for the standalone command before opening folders", async () =>
+    {
+        var (catalog, source, backup, _) = TakeoverFolders(root);
+        var p = catalog.Propose(source, backup + "2", new());
+        catalog.Add(p);
+        Task<CommandPipe> startup;
+        using (File.Open(Path.Combine(catalog.AppDirectory, "commands.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        await using (var cli = new FolderSession(catalog, p))
+        {
+            True(cli.LoadError == null);
+            startup = CommandPipe.StartAsync(catalog.AppDirectory, c => c.RunAsync(catalog));
+            await Task.Delay(600);
+            False(startup.IsCompleted);
+        }
+        await using var pipe = await startup.WaitAsync(TimeSpan.FromSeconds(5));
+        await using var app = new FolderSession(catalog, p);
+        True(app.LoadError == null);
+        Equal(1, (await CommandPipe.SendAsync(catalog.AppDirectory, new BackupCommand("list"))).GetArrayLength());
+    }),
+    ("Failed history restore before writing releases the hold and preserves resume intent", async () =>
+    {
+        var area = Path.Combine(root, "unwritten");
+        var catalog = new FolderCatalog(Path.Combine(area, "a")) { McpPermission = McpPermission.Execute };
+        var p = catalog.Propose(Directory.CreateDirectory(Path.Combine(area, "s")).FullName, Path.Combine(area, "b"), new());
+        catalog.Add(p);
+        var path = Path.Combine(p.SourceDirectory, "x");
+        File.WriteAllText(path, "one");
+        string? version;
+        await using (var session = new FolderSession(catalog, p))
+        {
+            await session.InitializeAndStartAsync();
+            version = (await session.Engine.ReadHistoryAsync()).Single().PreservedPath;
+            using (File.OpenRead(path))
+                await Throws(() => new BackupCommand("restore", p.Id, version, true).RunAsync(catalog, [session]));
+            True(session.IsRunning);
+            True(Directory.EnumerateDirectories(p.RecoveryDirectory, "source-before-restore-*").Any());
+            Equal(0, session.Engine.Status.PendingRestores.Count);
+        }
+        File.WriteAllText(path, "two");
+        using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            await Throws(() => new BackupCommand("restore", p.Id, version, true, true).RunAsync(catalog));
+        Equal("two", File.ReadAllText(path));
+        await using var reopened = new FolderSession(catalog, p);
+        True(reopened.ShouldResume());
+        await new BackupCommand("restore", p.Id, version, true).RunAsync(catalog, [reopened]);
+        Equal("one", File.ReadAllText(path));
+    }),
+    ("Removed 1.0 restore does not hold an active sibling or change the removed state", async () =>
+    {
+        var area = Path.Combine(root, "legacy-restore");
+        var catalog = new FolderCatalog(Path.Combine(area, "a"));
+        var source = Directory.CreateDirectory(Path.Combine(area, "s")).FullName;
+        var p = catalog.Propose(source, Path.Combine(area, "b"), new());
+        catalog.Add(p);
+        File.WriteAllText(Path.Combine(source, "x"), "one");
+        await using (var session = new FolderSession(catalog, p))
+        {
+            await session.Engine.InitializeAsync();
+            await session.BeginRestoreAsync();
+        }
+        JsonFiles.Write(Path.Combine(catalog.AppDirectory, "folders.json"), new CatalogData { Removed = [p] });
+        catalog = new FolderCatalog(catalog.AppDirectory);
+        var sibling = catalog.Propose(source, Path.Combine(area, "c"), new());
+        catalog.Add(sibling);
+        await using var active = new FolderSession(catalog, sibling);
+        await active.Engine.InitializeAsync();
+        Equal("one", File.ReadAllText(Path.Combine(sibling.BackupDirectory, "x")));
+        True(BackupEngine.SavedRestore(p));
+    }),
+    ("Cancelling history restore returns to destination review across restart", async () =>
+    {
+        var area = Path.Combine(root, "review-cancel");
+        var catalog = new FolderCatalog(Path.Combine(area, "a"));
+        var p = catalog.Propose(Directory.CreateDirectory(Path.Combine(area, "s")).FullName, Path.Combine(area, "b"), new());
+        catalog.Add(p);
+        File.WriteAllText(Path.Combine(p.SourceDirectory, "x"), "one");
+        var destination = Path.Combine(p.BackupDirectory, "x");
+        await using (var session = new FolderSession(catalog, p))
+        {
+            await session.Engine.InitializeAsync();
+            var entry = (await session.Engine.ReadHistoryAsync()).Single();
+            await session.Engine.ResumeAsync();
+            File.WriteAllText(destination, "external");
+            await Throws(() => session.Engine.FullSyncAsync());
+            var before = session.Engine.Status;
+            Equal(BackupMode.NeedsReview, before.Mode);
+            True(await session.ApplyPreparedAsync(async () =>
+            {
+                await session.Engine.PrepareHistoryRestoreAsync(entry);
+                return null;
+            }) == null);
+            Equal(before.Mode, session.Engine.Status.Mode);
+            Equal(before.Notice, session.Engine.Status.Notice);
+        }
+        await using var reopened = new FolderSession(catalog, p);
+        Equal(BackupMode.NeedsReview, reopened.Engine.Status.Mode);
+        Equal("external", File.ReadAllText(destination));
+    }),
     ("Retention defaults, upgrade protection and limits survive reload", () =>
     {
         using var fixture = new Fixture(root);

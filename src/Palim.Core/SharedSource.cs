@@ -48,7 +48,7 @@ public sealed partial class BackupEngine
         if (siblings.Any(e => e.Status.Mode == BackupMode.Restoring)) return true;
 
         // Standalone commands open only the requested profile. Restore mode survives restart.
-        foreach (var other in catalog?.Profiles ?? [])
+        foreach (var other in catalog?.ActiveProfiles ?? [])
         {
             if (other.Id == profile.Id || siblings.Any(e => e.profile.Id == other.Id) || !SharesSource(other)) continue;
             if (SavedRestore(other)) return true;

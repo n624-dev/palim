@@ -395,9 +395,10 @@ public sealed partial class BackupEngine : IDisposable
             JsonFiles.Write(receiptPath, receipt);
             var pending = new PendingRestore(plan.Id, receiptPath, 0, plan.Items.Count);
             state.PendingRestores.Add(pending);
-            Save(); // A crash anywhere after this point requires explicit review.
+            var writeStarted = false;
             try
             {
+                Save(); // A crash anywhere after this point requires explicit review.
                 foreach (var item in plan.Items)
                 {
                     token.ThrowIfCancellationRequested();
@@ -406,7 +407,7 @@ public sealed partial class BackupEngine : IDisposable
                     var length = new FileInfo(staged).Length;
                     WriteVerified(staged,
                         profile.SourceDirectory, item.OriginalHash,
-                        item.StagedHash, "source-write-rollback", item.RelativePath, out var previous);
+                        item.StagedHash, "source-write-rollback", item.RelativePath, out _, writing: () => writeStarted = true);
                     receipt.Applied.Add(item.RelativePath);
                     state.PendingRestores[^1] = pending = pending with { Applied = receipt.Applied.Count };
                     JsonFiles.Write(receiptPath, receipt);
@@ -435,8 +436,12 @@ public sealed partial class BackupEngine : IDisposable
             }
             catch (Exception error)
             {
+                // Applied can still be zero after a partial overwrite. Only discard a
+                // pending attempt when we know no source file could have changed.
+                if (!writeStarted) ClearPendingRestore(pending);
                 receipt.Error = error.Message;
                 JsonFiles.Write(receiptPath, receipt);
+                if (!writeStarted) throw;
                 state.Notice = L.F($"復元が途中で停止しました。復元前のデータ: {originals}");
                 Save();
                 throw;
@@ -468,6 +473,27 @@ public sealed partial class BackupEngine : IDisposable
     {
         if (state.PendingRestores.Count != 0)
             throw new SafetyException(L.T("途中で停止した復元の結果を確認してください。"));
+    }
+
+    internal async Task<bool> CancelUnwrittenRestoreAsync(BackupStatus before)
+    {
+        await gate.WaitAsync();
+        try
+        {
+            if (state.Mode != BackupMode.Restoring || state.PendingRestores.Count != 0) return false;
+            var notice = state.Notice;
+            state.Mode = before.Mode;
+            state.Notice = before.Notice;
+            try { Save(); }
+            catch
+            {
+                state.Mode = BackupMode.Restoring;
+                state.Notice = notice;
+                throw;
+            }
+            return true;
+        }
+        finally { gate.Release(); }
     }
 
     public async Task CompleteRestoreAsync(CancellationToken token = default)
@@ -615,7 +641,7 @@ public sealed partial class BackupEngine : IDisposable
     }
 
     private bool WriteVerified(string stagedFile, string destinationRoot, string? expectedHash, string newHash,
-        string purpose, string relative, out string? previous, PendingSet? held = null, FileRecord? copied = null)
+        string purpose, string relative, out string? previous, PendingSet? held = null, FileRecord? copied = null, Action? writing = null)
     {
         using var input = FileInventory.OpenStable(stagedFile);
         if (FileInventory.Hash(input) != newHash) throw new SafetyException(L.T("コピー元の退避データが一致しません。"));
@@ -631,6 +657,7 @@ public sealed partial class BackupEngine : IDisposable
             if (!existed && held == null)
             {
                 FolderCatalog.PublishMissing(input, destinationRoot, relative, newHash);
+                writing?.Invoke();
                 return true;
             }
             stream = new FileStream(destination, existed ? FileMode.Open : FileMode.CreateNew,
@@ -652,6 +679,7 @@ public sealed partial class BackupEngine : IDisposable
         }
         try
         {
+            writing?.Invoke();
             input.CopyTo(output);
             output.SetLength(input.Length);
             output.Flush(true);

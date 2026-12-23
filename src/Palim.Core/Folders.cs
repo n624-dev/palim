@@ -264,9 +264,47 @@ public sealed partial class FolderSession : IAsyncDisposable
     public async Task BeginRestoreAsync()
     {
         if (Engine.Status.Mode == BackupMode.Restoring) return;
-        await PauseAsync();
+        await ShutdownAsync();
+        await EnterRestoreAsync();
+    }
+
+    private async Task EnterRestoreAsync()
+    {
+        Remember(false);
         await Task.Run(() => Engine.BeginRestoreAsync());
         Changed?.Invoke();
+    }
+
+    // A null plan means the user cancelled the preview. Keep any pre-existing restore hold.
+    public async Task<RestoreReceipt?> ApplyPreparedAsync(Func<Task<RestorePlan?>> prepare, bool requireStopped = false)
+    {
+        var running = IsRunning;
+        if (Engine.Status.Mode != BackupMode.Restoring) await ShutdownAsync();
+        var before = Engine.Status;
+        // A scan may have entered review while we waited for it to stop.
+        if (requireStopped && (before.Mode != BackupMode.Stopped || MassChange != null))
+            throw new SafetyException(Problem ?? L.T("アプリで状態を確認してください。"));
+        var entered = before.Mode != BackupMode.Restoring;
+        var resume = entered && ShouldResume();
+        RestoreReceipt? receipt = null;
+        try
+        {
+            if (entered) await EnterRestoreAsync();
+            var plan = await prepare();
+            if (plan != null) receipt = await Task.Run(() => Engine.ApplyRestoreAsync(plan));
+            return receipt;
+        }
+        finally
+        {
+            if (entered && receipt == null && await Engine.CancelUnwrittenRestoreAsync(before))
+            {
+                // Preserve the next launch's intent even if the drive is now unavailable.
+                if (resume) Remember(true);
+                if (running && before.Mode == BackupMode.Stopped && before.MassChange == null)
+                    await worker!.StartAsync();
+                Changed?.Invoke();
+            }
+        }
     }
 
     public bool ShouldResume() => engine != null

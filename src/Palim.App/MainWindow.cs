@@ -20,9 +20,10 @@ public sealed class MainWindow : Window
     private bool closing;
     private bool trayHintShown;
     private readonly Tray tray;
-    private readonly CommandPipe commands;
+    private readonly CancellationTokenSource startup = new();
+    private CommandPipe? commands;
     private readonly HashSet<string> announced = [];
-    public AppModel Model { get; }
+    public AppModel Model { get; private set; } = null!;
 
     public MainWindow()
     {
@@ -39,17 +40,16 @@ public sealed class MainWindow : Window
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "app.ico"));
         SizeToScreen(WinRT.Interop.WindowNative.GetWindowHandle(this));
 
-        Model = new AppModel(Program.DataDirectory, action => DispatcherQueue.TryEnqueue(() => action()));
-        Model.Changed += QueueRefresh;
-        Model.Changed += UpdateTray;
         AppWindow.Closing += OnClosing;
 
         tray = new Tray(WinRT.Interop.WindowNative.GetWindowHandle(this), AppContext.BaseDirectory);
-        commands = new CommandPipe(Model.Catalog.AppDirectory, HandleCommandAsync);
         tray.Open += BringForward;
         tray.Menu = TrayMenu;
         // Never hold up shutdown; give an in-flight copy a moment to finish.
-        tray.SessionEnding += () => Task.Run(Model.ShutdownAsync).Wait(TimeSpan.FromSeconds(4));
+        tray.SessionEnding += () =>
+        {
+            if (commands != null) Task.Run(Model.ShutdownAsync).Wait(TimeSpan.FromSeconds(4));
+        };
     }
 
     private Task<JsonElement> HandleCommandAsync(BackupCommand command)
@@ -57,7 +57,7 @@ public sealed class MainWindow : Window
         var done = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!DispatcherQueue.TryEnqueue(async () =>
         {
-            if (busy) { done.SetException(new SafetyException(L.T("処理中です。"))); return; }
+            if (busy || commands == null) { done.SetException(new SafetyException(L.T("処理中です。"))); return; }
             var sessions = Model.Sessions.ToArray();
             await RunAsync(async () =>
             {
@@ -72,9 +72,9 @@ public sealed class MainWindow : Window
     private IReadOnlyList<(string, Action)> TrayMenu()
     {
         var entries = new List<(string, Action)> { (L.T("開く"), BringForward) };
-        if (!busy && Model.Sessions.Any(s => s.IsRunning))
+        if (commands != null && !busy && Model.Sessions.Any(s => s.IsRunning))
             entries.Add((L.T("すべて一時停止"), () => Run(async () => { foreach (var s in Model.Sessions.Where(s => s.IsRunning).ToArray()) await s.PauseAsync(); })));
-        else if (!busy && Model.Sessions.Any(HomeViews.CanResume))
+        else if (commands != null && !busy && Model.Sessions.Any(HomeViews.CanResume))
             entries.Add((L.T("すべて再開"), () => Run(async () => { foreach (var s in Model.Sessions.Where(HomeViews.CanResume).ToArray()) await s.StartAsync(); })));
         entries.Add((L.T("終了"), RequestExit));
         return entries;
@@ -102,16 +102,31 @@ public sealed class MainWindow : Window
         }
     }
 
-    public void Start(bool background)
+    public async Task StartAsync(bool background)
     {
-        ShowHome();
+        working.Visibility = Visibility.Visible;
         if (!background) Activate();
+        try
+        {
+            // A standalone command releases its folder locks before releasing commands.lock.
+            commands = await CommandPipe.StartAsync(Program.DataDirectory, HandleCommandAsync, startup.Token);
+            Model = new AppModel(Program.DataDirectory, action => DispatcherQueue.TryEnqueue(() => action()));
+            Model.Changed += QueueRefresh;
+            Model.Changed += UpdateTray;
+        }
+        catch (OperationCanceledException) when (startup.IsCancellationRequested) { return; }
+        catch (Exception error)
+        {
+            var listener = commands;
+            commands = null;
+            if (listener != null) await listener.DisposeAsync();
+            Show(new TextBlock { Text = error.Message, TextWrapping = TextWrapping.Wrap });
+            tray.Notify(error.Message);
+            return;
+        }
+        finally { working.Visibility = Visibility.Collapsed; }
+        ShowHome();
         UpdateTray();
-        _ = ResumeAsync();
-    }
-
-    private async Task ResumeAsync()
-    {
         await Model.ResumeAsync();
         UpdateTray();
         if (Model.Sessions.Any(s => !s.IsRunning && s.ShouldResume()))
@@ -204,10 +219,14 @@ public sealed class MainWindow : Window
         }
         busy = true;
         host.IsEnabled = false;
-        try { await commands.DisposeAsync(); }
-        catch (Exception error) { Model.Write(error.Message); }
-        try { await Model.ShutdownAsync(); }
-        catch (Exception error) { Model.Write(error.Message); }
+        startup.Cancel();
+        if (commands != null)
+        {
+            try { await commands.DisposeAsync(); }
+            catch (Exception error) { Model.Write(error.Message); }
+            try { await Model.ShutdownAsync(); }
+            catch (Exception error) { Model.Write(error.Message); }
+        }
         closing = true;
         tray.Dispose();
         Close();
