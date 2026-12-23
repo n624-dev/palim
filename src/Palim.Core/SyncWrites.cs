@@ -70,7 +70,7 @@ public sealed partial class BackupEngine
     // Keep finished copies when a scan stops early. If saving fails too, the journal still has them.
     private void AbandonWrites()
     {
-        if (writing != null) state.UnsettledWrites.Add(writing);
+        if (writing != null) Unsettle(writing);
         writing = null;
         if (!unsavedWrites) return;
         try
@@ -104,7 +104,7 @@ public sealed partial class BackupEngine
         // Only the last one may have stopped anywhere, so compare it with the destination later.
         var known = state.PendingHistory.ToHashSet();
         foreach (var entry in entries.SkipLast(1)) Confirm(entry, known);
-        if (!known.Contains(entries[^1]) && !state.UnsettledWrites.Contains(entries[^1])) state.UnsettledWrites.Add(entries[^1]);
+        if (!known.Contains(entries[^1]) && !state.UnsettledWrites.Contains(entries[^1])) Unsettle(entries[^1]);
     }
 
     private void Confirm(HistoryEntry entry, HashSet<HistoryEntry>? known = null)
@@ -118,6 +118,13 @@ public sealed partial class BackupEngine
         record.DeletedFromSourceUtc = null;
         record.SourceStamp = record.DestinationStamp = null;
         if (known == null || known.Add(entry)) state.PendingHistory.Add(entry);
+    }
+
+    private void Unsettle(HistoryEntry entry)
+    {
+        state.UnsettledWrites.Add(entry);
+        // A drive pulled out while writing can hold new content under the old file times.
+        if (state.Files.TryGetValue(entry.RelativePath, out var record)) record.DestinationStamp = null;
     }
 
     private void SettleWrite(string relative, string? hash)

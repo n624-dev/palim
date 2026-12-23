@@ -1059,6 +1059,27 @@ var tests = new (string Name, Func<Task> Run)[]
         Equal("new b", f.ReadBackup("b"));
         Equal(2, (await f.Engine.ReadHistoryAsync()).Count(e => e.RelativePath == "b" && e.Kind == HistoryKind.Updated));
     }),
+    ("A write cut off by a pulled drive asks for review even if the file times look unchanged", async () =>
+    {
+        using var f = new Fixture(root);
+        f.Write("a", "old");
+        await f.Engine.InitializeAsync();
+        await f.Engine.ResumeAsync();
+        await f.Engine.SyncAsync();
+        const System.Reflection.BindingFlags hidden = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var state = (BackupState)typeof(BackupEngine).GetField("state", hidden)!.GetValue(f.Engine)!;
+        var record = state.Files["a"];
+        // Some of the new content arrived, but NTFS lost the new times with the drive.
+        f.WriteBackup("a", "nel");
+        using (var output = File.OpenRead(f.Backup("a"))) record.DestinationStamp = FileStamp.Read(output);
+        f.Write("a", "new");
+        typeof(BackupEngine).GetField("writing", hidden)!.SetValue(f.Engine, new HistoryEntry(DateTimeOffset.UtcNow, "a",
+            HistoryKind.Updated, FileInventory.HashIfExists(f.Source("a")), 3, null, record.BackupHash));
+        typeof(BackupEngine).GetMethod("AbandonWrites", hidden)!.Invoke(f.Engine, null);
+        await Throws(() => f.Engine.SyncAsync());
+        Equal(BackupMode.NeedsReview, f.Engine.Status.Mode);
+        Equal("nel", f.ReadBackup("a"));
+    }),
     ("A crashed scan still detects later destination changes", async () =>
     {
         using var f = await CrashedScan(root, "new b");
@@ -1670,24 +1691,6 @@ var tests = new (string Name, Func<Task> Run)[]
             using var input = File.OpenRead(fixture.Source(name));
             return FileStamp.Read(input);
         }
-        // The same steps as the check of cached destinations above.
-        for (var i = 0; i < 40; i++)
-        {
-            using var other = new Fixture(root);
-            other.Write(name, "first");
-            await other.Engine.InitializeAsync();
-            await other.Engine.ResumeAsync();
-            await other.Engine.SyncAsync();
-            FileStamp Look() { using var input = File.OpenRead(other.Backup(name)); return FileStamp.Read(input); }
-            var old = Look();
-            other.WriteBackup(name, "other");
-            File.SetLastWriteTimeUtc(other.Backup(name), old.LastWriteUtc);
-            var equal = Look().Matches(old);
-            var apart = (Look().ChangeTime - old.ChangeTime) / 10000.0;
-            try { await other.Engine.SyncAsync(); }
-            catch (SafetyException) { if (equal || i < 3) Console.WriteLine($"     {i}: rejected, same times: {equal}, {apart} ms apart"); continue; }
-            Console.WriteLine($"     {i}: NOT REJECTED, same times: {equal}, {apart} ms apart, {other.Engine.Status.Mode}, pending: {string.Join(", ", other.Engine.Status.PendingFiles)}");
-        }
         var same = 0;
         for (var i = 1; i <= 60; i++)
         {
@@ -1700,6 +1703,7 @@ var tests = new (string Name, Func<Task> Run)[]
             await fixture.Engine.SyncAsync();
             Equal($"{i + 500:000}", fixture.ReadBackup(name));
         }
+        // How often depends on the speed of the PC.
         Console.WriteLine($"     The file times stayed the same in {same} of 60 edits.");
     }),
     ("State without file stamps loads and rebuilds metadata from content", async () =>
