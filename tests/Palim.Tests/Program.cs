@@ -799,6 +799,92 @@ var tests = new (string Name, Func<Task> Run)[]
         Equal(1, (await fixture.Engine.SyncAsync()).Copied);
         Equal("new", fixture.ReadBackup("item.txt"));
     }),
+    ("Initial retry updates only published versions after interruption", async () =>
+    {
+        using var f = new Fixture(root);
+        f.Write("a", "first");
+        f.Write("b", "second");
+        f.WriteBackup("b", "second");
+        f.Write("c", "last");
+        f.Engine.Progress += progress =>
+        {
+            if (progress?.CurrentFile == "c") throw new IOException("Interrupted");
+        };
+        await Throws(() => f.Engine.InitializeAsync());
+        Equal("first", f.ReadBackup("a"));
+        f.Reopen();
+        f.Write("a", "edited");
+        f.Write("b", "edited");
+        await Throws(() => f.Engine.InitializeAsync());
+        Equal("second", f.ReadBackup("b"));
+        f.Write("b", "second");
+        f.WriteBackup("a", "external");
+        await Throws(() => f.Engine.InitializeAsync());
+        Equal("external", f.ReadBackup("a"));
+        f.WriteBackup("a", "first");
+        await f.Engine.InitializeAsync();
+        Equal("edited", f.ReadBackup("a"));
+        Equal("last", f.ReadBackup("c"));
+    }),
+    ("Interrupted new backup publication retries without review", async () =>
+    {
+        using var f = new Fixture(root);
+        await f.Engine.InitializeAsync();
+        await f.Engine.ResumeAsync();
+        f.Write("new", "complete");
+        using var broken = new InterruptedStream();
+        ThrowsSync(() => f.Engine.WriteVerified(broken, f.Profile.BackupDirectory, null,
+            FileInventory.Hash(broken), "backup-before-update", "new", out _, new PendingSet([])));
+        False(File.Exists(f.Backup("new")));
+        Equal(1, (await f.Engine.SyncAsync()).Copied);
+        Equal("complete", f.ReadBackup("new"));
+        Equal(BackupMode.Running, f.Engine.Status.Mode);
+    }),
+    ("A changing source holds only that file until stable", async () =>
+    {
+        using var f = new Fixture(root);
+        await f.Engine.InitializeAsync();
+        await f.Engine.ResumeAsync();
+        f.Write("a", "log");
+        f.Write("b", "other");
+        void Change(CopyProgress? progress)
+        {
+            if (progress?.CurrentFile == "a") File.AppendAllText(f.Source("a"), "!");
+        }
+        f.Engine.Progress += Change;
+        Equal(1, (await f.Engine.SyncAsync()).Copied);
+        Equal("other", f.ReadBackup("b"));
+        Equal("a", f.Engine.PendingFiles.Single().RelativePath);
+        False(File.Exists(f.Backup("a")));
+        f.Engine.Progress -= Change;
+        Equal(1, (await f.Engine.SyncAsync()).Copied);
+        Equal("log!", f.ReadBackup("a"));
+    }),
+    ("File and folder swaps preserve both destinations through reconciliation", async () =>
+    {
+        using var f = new Fixture(root);
+        f.Write("a", "old file");
+        f.Write("b/child", "old child");
+        await f.Engine.InitializeAsync();
+        await f.Engine.ResumeAsync();
+        File.Delete(f.Source("a"));
+        f.Write("a/nested/child", "new child");
+        Directory.Delete(f.Source("b"), true);
+        f.Write("b", "new file");
+        f.Write("z", "other");
+        Equal(1, (await f.Engine.SyncAsync()).Copied);
+        Equal("other", f.ReadBackup("z"));
+        True(f.Engine.PendingFiles.Any(p => p.RelativePath == "a"));
+        True(f.Engine.PendingFiles.Any(p => p.RelativePath == "b"));
+        f.Reopen();
+        await f.Engine.PreserveDestinationAndReconcileAsync();
+        await f.Engine.ResumeAsync();
+        f.Write("z", "updated");
+        Equal(1, (await f.Engine.SyncAsync()).Copied);
+        Equal("old file", f.ReadBackup("a"));
+        Equal("old child", f.ReadBackup("b/child"));
+        Equal("updated", f.ReadBackup("z"));
+    }),
     ("A destination locked after preflight holds only that update", async () =>
     {
         using var fixture = new Fixture(root);
@@ -819,12 +905,14 @@ var tests = new (string Name, Func<Task> Run)[]
             Equal(1, (await fixture.Engine.SyncAsync()).Copied);
             Equal("first.txt", fixture.Engine.PendingFiles.Single().RelativePath);
             Equal("other", fixture.ReadBackup("second.txt"));
+            held!.Dispose();
+            Equal(0, (await fixture.Engine.SyncAsync()).Copied);
+            Equal(1, fixture.Engine.PendingCount);
         }
         finally { fixture.Engine.Progress -= Hold; held?.Dispose(); }
         Equal("old", fixture.ReadBackup("first.txt"));
-        var stage = Directory.GetDirectories(fixture.Profile.RecoveryDirectory, "copy-stage-*").Single();
+        False(Directory.EnumerateDirectories(fixture.Profile.RecoveryDirectory, "copy-stage-*").Any());
         fixture.Reopen();
-        Equal("new", File.ReadAllText(Path.Combine(stage, "first.txt")));
         await fixture.Engine.ResumeAsync();
         Equal(1, (await fixture.Engine.SyncAsync()).Copied);
         Equal("new", fixture.ReadBackup("first.txt"));

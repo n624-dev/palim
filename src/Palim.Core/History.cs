@@ -189,17 +189,18 @@ public sealed partial class BackupEngine
                 yield return path;
     }
 
-    // A stage left by another run may be the last copy. Only remove our own
-    // verified file after committing its destination hash. Never recurse here.
-    private void RemoveCommittedStage(string stage, string relative, string hash)
+    // Only our current stage, with another verified copy at source (held)
+    // or destination (committed). Never recurse or sweep earlier attempts.
+    private void RemoveCopyStage(string stage, string relative, string? hash, string otherRoot)
     {
         try
         {
             if (!IsCopyStage(stage)) return;
+            if (hash == null) { Directory.Delete(stage); return; }
             var path = PathSafety.Resolve(stage, relative);
             PathSafety.EnsureSingleLinkForWrite(path);
-            if (FileInventory.HashIfExists(path) != hash
-                || FileInventory.HashIfExists(PathSafety.Resolve(profile.BackupDirectory, relative)) != hash) return;
+            using var other = FileInventory.OpenStable(PathSafety.Resolve(otherRoot, relative));
+            if (FileInventory.HashIfExists(path) != hash || FileInventory.Hash(other) != hash) return;
             File.Delete(path);
             var root = PathSafety.Normalize(stage);
             for (var dir = Path.GetDirectoryName(path); dir != null && dir.Length >= root.Length; dir = Path.GetDirectoryName(dir))

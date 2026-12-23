@@ -40,7 +40,9 @@ public sealed partial class BackupEngine
         {
             token.ThrowIfCancellationRequested();
             if (state.Files.ContainsKey(relative)) continue;
-            var actual = FileInventory.HashIfExists(PathSafety.Resolve(profile.BackupDirectory, relative));
+            var path = PathSafety.Resolve(profile.BackupDirectory, relative);
+            if (TypeConflict(path)) continue;
+            var actual = FileInventory.HashIfExists(path);
             if (actual == null || actual == file.Hash) continue;
             FileInventory.Capture(profile.BackupDirectory, relative, recovery, actual);
             updates.Add(relative, actual);

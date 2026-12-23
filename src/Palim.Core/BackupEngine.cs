@@ -101,6 +101,44 @@ public sealed partial class BackupEngine : IDisposable
         finally { gate.Release(); }
     }
 
+    // Flush an intent before each rename without rewriting the entire growing state per file.
+    private sealed record InitialWrite(string Relative, string Hash, string Stage, string? FileId, string? PreviousHash);
+
+    private string InitialJournal(Guid id) => Path.Combine(profile.StateDirectory, $"initial-{id:N}.jsonl");
+
+    private Dictionary<string, InitialWrite> ReadInitialWrites()
+    {
+        var writes = new Dictionary<string, InitialWrite>(StringComparer.OrdinalIgnoreCase);
+        foreach (var id in state.InitialJournals)
+        {
+            var path = InitialJournal(id);
+            PathSafety.EnsureSingleLinkForWrite(path);
+            foreach (var line in File.ReadLines(path))
+            {
+                try
+                {
+                    if (JsonSerializer.Deserialize<InitialWrite>(line, JournalOptions) is { } write
+                        && FolderCatalog.IsTakeoverStage(write.Stage))
+                        writes[write.Relative] = write;
+                }
+                catch (JsonException) { } // A torn final intent could not have published.
+            }
+        }
+        return writes;
+    }
+
+    private bool Published(Dictionary<string, InitialWrite> writes, string relative, string hash)
+    {
+        if (!writes.TryGetValue(relative, out var write) || (write.Hash != hash && write.PreviousHash != hash)) return false;
+        // A failed no-overwrite rename leaves the stage in place.
+        var stage = Path.Combine(profile.BackupDirectory, write.Stage);
+        PathSafety.EnsureNoLinks(stage);
+        if (Path.Exists(stage)) return false;
+        if (write.FileId == null) return true;
+        using var input = FileInventory.OpenStable(PathSafety.Resolve(profile.BackupDirectory, relative));
+        return FileStamp.Read(input).FileId == write.FileId;
+    }
+
     public async Task<string> InitializeAsync(CancellationToken token = default)
     {
         await gate.WaitAsync(token);
@@ -113,14 +151,17 @@ public sealed partial class BackupEngine : IDisposable
             var held = new PendingSet(state.PendingFiles);
             var inventory = FileInventory.Read(profile.SourceDirectory, token, profile.Filter, held);
             var initialIdentity = PathSafety.DirectoryIdentity(profile.SourceDirectory);
+            var marker = Path.Combine(profile.BackupDirectory, PathSafety.MarkerName);
+            var resume = File.Exists(marker) && initialIdentity == state.SourceIdentity
+                && PathSafety.DirectoryIdentity(profile.BackupDirectory) == state.BackupIdentity;
+            var published = resume ? ReadInitialWrites() : new Dictionary<string, InitialWrite>();
             // Check every existing destination BEFORE creating a checkpoint or modifying destination files.
             foreach (var file in inventory.Files.Values)
             {
                 if (!TryDestinationHash(file.RelativePath, held, out var existing)) continue;
-                if (existing != null && existing != file.Hash)
+                if (existing != null && existing != file.Hash && !Published(published, file.RelativePath, existing))
                     throw new SafetyException(L.F($"コピー先に異なる内容があります。上書きしません: {file.RelativePath}"));
             }
-            var marker = Path.Combine(profile.BackupDirectory, PathSafety.MarkerName);
             PathSafety.EnsureSingleLinkForWrite(marker);
             if (File.Exists(marker))
             {
@@ -146,23 +187,48 @@ public sealed partial class BackupEngine : IDisposable
                 throw new SafetyException(L.T("作業元が入れ替わりました。コピーを中止しました。"));
             Directory.CreateDirectory(profile.BackupDirectory);
             PathSafety.Validate(profile);
+            if (!resume) state.InitialJournals.Clear();
+            state.Files.Clear();
             state.SourceIdentity = initialIdentity;
             state.BackupIdentity = PathSafety.DirectoryIdentity(profile.BackupDirectory);
             if (!File.Exists(marker))
             {
-                using var output = new FileStream(marker, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-                JsonSerializer.Serialize(output, new BackupOwner(profile.Id, initialIdentity, state.BackupIdentity), JsonFiles.Options);
-                output.Flush(true);
+                var temporary = marker + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    JsonSerializer.Serialize(output, new BackupOwner(profile.Id, initialIdentity, state.BackupIdentity), JsonFiles.Options);
+                    output.Flush(true);
+                }
+                File.Move(temporary, marker);
             }
-            foreach (var relative in inventory.Directories)
-                Directory.CreateDirectory(PathSafety.Resolve(profile.BackupDirectory, relative));
+            CreateBackupDirectories(inventory, held);
+            var id = Guid.NewGuid();
+            using var journal = new FileStream(InitialJournal(id), FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            state.InitialJournals.Add(id);
+            Save();
             foreach (var file in snapshot)
             {
                 token.ThrowIfCancellationRequested();
                 Progress?.Invoke(new CopyProgress(state.Files.Count, snapshot.Count, file.RelativePath));
                 if (held.Contains(file.RelativePath) || !TryDestinationHash(file.RelativePath, held, out var existing)) continue;
-                if (existing != file.Hash && !WriteVerified(PathSafety.Resolve(checkpoint, file.RelativePath),
-                    profile.BackupDirectory, null, file.Hash, "initial-copy", file.RelativePath, out _, held)) continue;
+                if (existing != null && existing != file.Hash && !Published(published, file.RelativePath, existing))
+                    throw new SafetyException(L.F($"コピー先に異なる内容があります。上書きしません: {file.RelativePath}"));
+                if (existing != file.Hash)
+                {
+                    void Remember(string stage, string? fileId)
+                    {
+                        JsonSerializer.Serialize(journal, new InitialWrite(file.RelativePath, file.Hash, stage, fileId, existing), JournalOptions);
+                        journal.WriteByte((byte)'\n');
+                        journal.Flush(true);
+                    }
+                    if (existing != null)
+                    {
+                        var prior = published[file.RelativePath];
+                        Remember(prior.Stage, prior.FileId);
+                    }
+                    if (!WriteVerified(PathSafety.Resolve(checkpoint, file.RelativePath), profile.BackupDirectory,
+                        existing, file.Hash, "backup-before-update", file.RelativePath, out _, held, beforePublish: Remember)) continue;
+                }
                 RecordScan(file.RelativePath, HistoryKind.Added, file.Hash, file.Length,
                     PathSafety.Resolve(checkpoint, file.RelativePath), file.Hash);
                 state.Files[file.RelativePath] = new FileRecord
@@ -171,6 +237,7 @@ public sealed partial class BackupEngine : IDisposable
                 };
             }
             state.Directories = inventory.Directories.ToList();
+            state.InitialJournals.Clear();
             state.Initialized = true;
             state.Mode = BackupMode.Stopped;
             state.Notice = L.F($"初回のローカル退避: {checkpoint}。クラウドに同期する場合は、同期の状態も確認してください。");
@@ -240,8 +307,7 @@ public sealed partial class BackupEngine : IDisposable
             var copied = 0;
             var pending = inventory.Files.Values.Count(f => !held.Contains(f.RelativePath)
                 && (!state.Files.TryGetValue(f.RelativePath, out var known) || known.BackupHash != f.Hash));
-            foreach (var relative in inventory.Directories)
-                Directory.CreateDirectory(PathSafety.Resolve(profile.BackupDirectory, relative));
+            CreateBackupDirectories(inventory, held);
             foreach (var file in inventory.Files.Values)
             {
                 token.ThrowIfCancellationRequested();
@@ -254,10 +320,17 @@ public sealed partial class BackupEngine : IDisposable
                     Progress?.Invoke(new CopyProgress(copied, pending, file.RelativePath));
                     var stage = NewRecoveryFolder("copy-stage");
                     record = new FileRecord { BackupHash = file.Hash, Length = file.Length };
-                    if (FileInventory.TryCapture(profile.SourceDirectory, file.RelativePath, stage, file.Hash, held) == null
-                        || !WriteVerified(PathSafety.Resolve(stage, file.RelativePath), profile.BackupDirectory,
-                            existing, file.Hash, "backup-before-update", file.RelativePath, out var previous, held, record))
+                    if (FileInventory.TryCapture(profile.SourceDirectory, file.RelativePath, stage, file.Hash, held) == null)
+                    {
+                        RemoveCopyStage(stage, file.RelativePath, null, profile.SourceDirectory);
                         continue;
+                    }
+                    if (!WriteVerified(PathSafety.Resolve(stage, file.RelativePath), profile.BackupDirectory,
+                            existing, file.Hash, "backup-before-update", file.RelativePath, out var previous, held, record))
+                    {
+                        RemoveCopyStage(stage, file.RelativePath, file.Hash, profile.SourceDirectory);
+                        continue;
+                    }
                     copied++;
                     changes.Add(new FileChange(file.RelativePath, existing == null ? "新規コピー" : "更新", file.Hash, existing));
                     record.LastCopiedUtc = DateTimeOffset.UtcNow;
@@ -265,7 +338,7 @@ public sealed partial class BackupEngine : IDisposable
                     state.Files[file.RelativePath] = record;
                     RecordScan(file.RelativePath, existing == null ? HistoryKind.Added : HistoryKind.Updated,
                         file.Hash, file.Length, previous, existing, commit: true);
-                    RemoveCommittedStage(stage, file.RelativePath, file.Hash);
+                    RemoveCopyStage(stage, file.RelativePath, file.Hash, profile.BackupDirectory);
                     continue;
                 }
                 if (record == null || record.DeletedFromSourceUtc != null)
@@ -528,7 +601,9 @@ public sealed partial class BackupEngine : IDisposable
             foreach (var (relative, record) in state.Files)
             {
                 token.ThrowIfCancellationRequested();
-                var actual = FileInventory.HashIfExists(PathSafety.Resolve(profile.BackupDirectory, relative));
+                var path = PathSafety.Resolve(profile.BackupDirectory, relative);
+                if (TypeConflict(path)) continue;
+                var actual = FileInventory.HashIfExists(path);
                 if (actual != record.BackupHash)
                 {
                     if (actual != null) FileInventory.Capture(profile.BackupDirectory, relative, recovery, actual);
@@ -587,11 +662,38 @@ public sealed partial class BackupEngine : IDisposable
         Save();
     }
 
+    private static bool TypeConflict(string path, bool directory = false)
+    {
+        if (!directory && Directory.Exists(path)) return true;
+        for (var parent = directory ? path : Path.GetDirectoryName(path);
+            parent != null && !Directory.Exists(parent); parent = Path.GetDirectoryName(parent))
+            if (File.Exists(parent)) return true;
+        return false;
+    }
+
+    private void CreateBackupDirectories(FileInventory inventory, PendingSet held)
+    {
+        foreach (var relative in inventory.Directories)
+        {
+            var path = PathSafety.Resolve(profile.BackupDirectory, relative);
+            if (TypeConflict(path, directory: true))
+                held.Add(relative, L.T("コピー先でファイルとフォルダーの名前が競合しています。"));
+            else Directory.CreateDirectory(path);
+        }
+    }
+
     private bool TryDestinationHash(string relative, PendingSet? held, out string? hash, FileRecord? cached = null)
     {
         try
         {
-            hash = FileInventory.HashIfExists(PathSafety.Resolve(profile.BackupDirectory, relative), cached);
+            var path = PathSafety.Resolve(profile.BackupDirectory, relative);
+            if (held != null && TypeConflict(path))
+            {
+                held.Add(relative, L.T("コピー先でファイルとフォルダーの名前が競合しています。"));
+                hash = null;
+                return false;
+            }
+            hash = FileInventory.HashIfExists(path, cached);
             return true;
         }
         catch (Exception error) when (held != null && held.Record(relative, error))
@@ -641,9 +743,17 @@ public sealed partial class BackupEngine : IDisposable
     }
 
     private bool WriteVerified(string stagedFile, string destinationRoot, string? expectedHash, string newHash,
-        string purpose, string relative, out string? previous, PendingSet? held = null, FileRecord? copied = null, Action? writing = null)
+        string purpose, string relative, out string? previous, PendingSet? held = null, FileRecord? copied = null,
+        Action<string, string?>? beforePublish = null, Action? writing = null)
     {
         using var input = FileInventory.OpenStable(stagedFile);
+        return WriteVerified(input, destinationRoot, expectedHash, newHash, purpose, relative, out previous, held, copied, beforePublish, writing);
+    }
+
+    internal bool WriteVerified(Stream input, string destinationRoot, string? expectedHash, string newHash,
+        string purpose, string relative, out string? previous, PendingSet? held = null, FileRecord? copied = null,
+        Action<string, string?>? beforePublish = null, Action? writing = null)
+    {
         if (FileInventory.Hash(input) != newHash) throw new SafetyException(L.T("コピー元の退避データが一致しません。"));
         previous = null;
         FileStream stream;
@@ -654,23 +764,22 @@ public sealed partial class BackupEngine : IDisposable
             if (held == null) Directory.CreateDirectory(Path.GetDirectoryName(destination)!); // Restore may recreate missing folders.
             PathSafety.EnsureSingleLinkForWrite(destination);
             if (File.Exists(destination) != existed) throw new SafetyException(L.F($"確認後にコピー先が変わりました: {relative}"));
-            if (!existed && held == null)
+            if (!existed)
             {
-                FolderCatalog.PublishMissing(input, destinationRoot, relative, newHash);
+                FolderCatalog.PublishMissing(input, destinationRoot, relative, newHash, beforePublish);
                 writing?.Invoke();
                 return true;
             }
-            stream = new FileStream(destination, existed ? FileMode.Open : FileMode.CreateNew,
+            stream = new FileStream(destination, FileMode.Open,
                 FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.WriteThrough);
         }
         catch (Exception error) when (held != null && held.Record(relative, error)) { return false; }
         using var output = stream;
-        var actual = existed ? FileInventory.Hash(output) : null;
+        var actual = FileInventory.Hash(output);
         if (actual != expectedHash) throw new SafetyException(L.F($"確認後にコピー先が変更されました。上書きしません: {relative}"));
-        if (existed)
+        previous = PathSafety.Resolve(NewRecoveryFolder(purpose), relative);
+        Directory.CreateDirectory(Path.GetDirectoryName(previous)!);
         {
-            previous = PathSafety.Resolve(NewRecoveryFolder(purpose), relative);
-            Directory.CreateDirectory(Path.GetDirectoryName(previous)!);
             using var rollback = new FileStream(previous, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
             output.CopyTo(rollback);
             rollback.Flush(true);
@@ -688,14 +797,11 @@ public sealed partial class BackupEngine : IDisposable
         }
         catch
         {
-            if (previous != null)
-            {
-                using var rollback = FileInventory.OpenStable(previous);
-                output.Position = 0;
-                rollback.CopyTo(output);
-                output.SetLength(rollback.Length);
-                output.Flush(true);
-            }
+            using var rollback = FileInventory.OpenStable(previous);
+            output.Position = 0;
+            rollback.CopyTo(output);
+            output.SetLength(rollback.Length);
+            output.Flush(true);
             throw;
         }
         return true;

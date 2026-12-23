@@ -49,6 +49,7 @@ public sealed class BackupState
     public string? ApprovedMassChange { get; set; }
     public string? Notice { get; set; }
     public Dictionary<string, FileRecord> Files { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public List<Guid> InitialJournals { get; set; } = [];
     public List<string> Directories { get; set; } = [];
     public List<HistoryEntry> PendingHistory { get; set; } = [];
     public List<PendingRestore> PendingRestores { get; set; } = [];
