@@ -39,6 +39,7 @@ public static class Translations
         ["大量の変更を検出したため、自動コピーを停止しました。上書き予定 {0} 件、作業元で削除 {1} 件。"] = "Automatic copying paused due to widespread changes. Files to overwrite: {0}. Deleted at source: {1}.",
         ["承認できる大量の変更はありません。"] = "There are no mass changes available for approval.",
         ["アクセスが拒否されました。"] = "Access denied.",
+        ["コピー先でファイルとフォルダーの名前が競合しています。"] = "A file and a folder have the same name at the destination.",
         ["ファイルが使用中です。"] = "File in use.",
         ["保留中"] = "Pending",
         ["{0} 件のファイルのコピーを保留しています。"] = "Files pending copy: {0}",

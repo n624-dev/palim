@@ -88,7 +88,6 @@ public sealed record FileInventory(IReadOnlyDictionary<string, SnapshotFile> Fil
     internal static SnapshotFile? TryCapture(string root, string relative, string outputRoot, string? expectedHash, PendingSet? held, string? inputRelative = null)
     {
         var target = PathSafety.Resolve(outputRoot, relative);
-        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
         FileStream stream;
         try { stream = OpenStable(PathSafety.Resolve(root, inputRelative ?? relative)); }
         catch (Exception error) when (held != null && held.Record(relative, error)) { return null; }
@@ -97,7 +96,13 @@ public sealed record FileInventory(IReadOnlyDictionary<string, SnapshotFile> Fil
         try { hash = Hash(input); }
         catch (Exception error) when (held != null && held.Record(relative, error)) { return null; }
         if (expectedHash != null && hash != expectedHash)
-            throw new SafetyException(L.F($"確認後にファイルが変更されました。再確認してください: {relative}"));
+        {
+            var message = L.F($"確認後にファイルが変更されました。再確認してください: {relative}");
+            if (held == null) throw new SafetyException(message);
+            held.Add(relative, message);
+            return null;
+        }
+        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
         using var output = new FileStream(target, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
         input.CopyTo(output);
         output.Flush(true);
@@ -138,9 +143,14 @@ internal sealed class PendingSet
             _ => null
         };
         if (reason == null) return false;
+        Add(relative, reason);
+        return true;
+    }
+
+    public void Add(string relative, string reason)
+    {
         var since = prior.GetValueOrDefault(relative)?.SinceUtc ?? DateTimeOffset.UtcNow;
         current.TryAdd(relative, new PendingFile(relative, reason, since));
-        return true;
     }
 }
 

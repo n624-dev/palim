@@ -235,7 +235,8 @@ public sealed partial class FolderCatalog
     }
 
     // Keep interrupted writes under the reserved name skipped by FileInventory.
-    internal static void PublishMissing(Stream input, string root, string relative, string expectedHash)
+    internal static void PublishMissing(Stream input, string root, string relative, string expectedHash,
+        Action<string, string?>? beforePublish = null)
     {
         var stage = Path.Combine(root, $"{StagePrefix}{Guid.NewGuid():N}.tmp");
         using (var output = new FileStream(stage, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
@@ -243,6 +244,7 @@ public sealed partial class FolderCatalog
             input.CopyTo(output);
             output.Flush(true);
             if (FileInventory.Hash(output) != expectedHash) throw new SafetyException(L.T("コピー後の照合に失敗しました。"));
+            beforePublish?.Invoke(Path.GetFileName(stage), FileStamp.Read(output).FileId);
         }
         PathSafety.EnsureSingleLinkForWrite(stage);
         File.Move(stage, PathSafety.Resolve(root, relative), overwrite: false);
