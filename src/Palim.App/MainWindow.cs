@@ -37,6 +37,10 @@ public sealed class MainWindow : Window
         SystemBackdrop = new MicaBackdrop();
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(bar);
+        // Windows can change its colors while the app runs; its own window buttons do not follow by themselves.
+        void MatchButtons() => AppWindow.TitleBar.PreferredTheme = root.ActualTheme == ElementTheme.Dark ? TitleBarTheme.Dark : TitleBarTheme.Light;
+        root.ActualThemeChanged += (_, _) => MatchButtons();
+        root.Loaded += (_, _) => MatchButtons();
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "app.ico"));
         SizeToScreen(WinRT.Interop.WindowNative.GetWindowHandle(this));
 

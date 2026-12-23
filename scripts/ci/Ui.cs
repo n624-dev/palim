@@ -222,6 +222,19 @@ partial class Smoke
         });
         ShowWindow(window, 3);
         SetForegroundWindow(window);
+        // A new runner can still show the first questions of Windows over everything. Nobody will answer them.
+        if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true") return;
+        for (var until = DateTime.UtcNow.AddSeconds(20); DateTime.UtcNow < until; Thread.Sleep(500))
+        {
+            GetWindowThreadProcessId(GetForegroundWindow(), out var pid);
+            if (pid == resident!.Id) return;
+            foreach (var setup in Process.GetProcessesByName("WWAHost").Concat(Process.GetProcessesByName("UserOOBEBroker")))
+            {
+                Log("Closing " + setup.ProcessName);
+                try { setup.Kill(); } catch (Exception error) { Log(error.Message); }
+            }
+            SetForegroundWindow(window);
+        }
     }
 
     static AutomationElement Find(string? key, ControlType? type = null, int index = 0)

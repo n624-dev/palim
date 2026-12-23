@@ -27,16 +27,17 @@ partial class Smoke
     // Windows can change its colors while the app runs. The window's own buttons must stay visible.
     static void ChangedTheme(bool light)
     {
-        SetTheme(!light);
         (int Background, int Contrast) Look()
         {
             GetWindowRect(window, out var rect);
             using var bitmap = new System.Drawing.Bitmap(130, 24);
             using (var graphics = System.Drawing.Graphics.FromImage(bitmap))
-                graphics.CopyFromScreen(rect.Width - 140, rect.Y + 6, 0, 0, bitmap.Size);
+                graphics.CopyFromScreen(rect.Width - 140, Math.Max(rect.Y, 0) + 6, 0, 0, bitmap.Size); // A maximized window starts above the screen.
             var gray = Enumerable.Range(0, 130).SelectMany(x => Enumerable.Range(0, 24).Select(y => (int)(bitmap.GetPixel(x, y).GetBrightness() * 255))).ToArray();
             return (gray[0], gray.Max() - gray.Min());
         }
+        Check(Look().Contrast > 100, $"Window buttons are hard to see at start: {Look()}");
+        SetTheme(!light);
         Wait("new colors", () => Look().Background > 128 != light);
         Thread.Sleep(2000);
         Shot("changed-theme");
@@ -203,7 +204,7 @@ partial class Smoke
         Click("この内容で始める");
         Find("すべて最新です");
         string[] destinations = [Copy, other];
-        foreach (var destination in destinations) FindText(destination, text => text == destination);
+        foreach (var destination in destinations) FindText(destination, text => Names(text, destination));
         Shot("two-destinations");
         for (var i = 0; i < destinations.Length; i++)
             foreach (var page in new[] { "履歴", "スナップショット", "ファイルを戻す" })
@@ -212,8 +213,8 @@ partial class Smoke
                 if (layout == "C") Expand(i);
                 Menu(page, folder: layout == "C" ? 0 : i);
                 Find(page == "ファイルを戻す" ? "復元を終える" : "戻る");
-                FindText($"{page} of {destinations[i]}", text => text == destinations[i]);
-                Check(!Shown(destinations[1 - i]), "Heading names the wrong destination");
+                FindText($"{page} of {destinations[i]}", text => Names(text, destinations[i]));
+                Check(!Shown(text => Names(text, destinations[1 - i])), "Heading names the wrong destination");
                 if (i == 1) Shot("heading-" + (page == "履歴" ? "history" : page == "スナップショット" ? "snapshots" : "restore"));
                 if (page != "ファイルを戻す") { Click("戻る"); continue; }
                 Click("復元を終える");
@@ -222,8 +223,12 @@ partial class Smoke
             }
     }
 
-    static bool Shown(string text) => AutomationElement.FromHandle(window)
-        .FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.NameProperty, text)).Count > 0;
+    // A long path loses its middle on screen, but never the folder's own name.
+    static bool Names(string text, string path) => text == path || text.Split('…') is [var start, var end]
+        && path.StartsWith(start) && path.EndsWith(end) && end.EndsWith("\\" + GetFileName(path));
+
+    static bool Shown(Func<string, bool> match) => AutomationElement.FromHandle(window)
+        .FindAll(TreeScope.Descendants, Condition.TrueCondition).Cast<AutomationElement>().Any(e => match(e.Current.Name));
 
     static void Expand(int index)
     {
