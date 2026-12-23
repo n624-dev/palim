@@ -4,91 +4,158 @@ on:
   pull_request:
 permissions:
   contents: read
+env:
+  VERSION: 1.0.0-dev.0
 jobs:
-  windows:
-    runs-on: windows-latest
-    outputs:
-      packaged: ${{ steps.package.outcome }}
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7.0.1
         with:
-          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Preservation regression tests
+        run: dotnet run --project tests/Palim.Tests/Palim.Tests.csproj -c Release
+
+  app:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
           persist-credentials: false
       - uses: actions/setup-dotnet@v6.1.0
         with:
           dotnet-version: '10.0.x'
       - name: Build
         run: dotnet build -c Release
-      - name: Preservation regression tests
-        run: dotnet run --project tests/Palim.Tests/Palim.Tests.csproj -c Release
       - name: Package
         run: dotnet publish src/Palim.App/Palim.App.csproj -c Release -o artifacts/app
       - name: Package CLI
         run: dotnet publish src/Palim.Cli/Palim.Cli.csproj -c Release -r win-x64 -o artifacts/app
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Palim-windows
+          path: artifacts/app/
+
+  installers:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6.1.0
+        with:
+          dotnet-version: '10.0.x'
       - name: Build installers
         shell: pwsh
-        run: ./scripts/build-installer.ps1 -Version 1.0.0-dev.0
-      - name: Test the x64 installer
-        shell: pwsh
-        run: ./scripts/test-installer.ps1 -Version 1.0.0-dev.0
+        run: ./scripts/build-installer.ps1 -Version $env:VERSION
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: Palim-installers
           path: artifacts/release/
           retention-days: 14
-      - uses: actions/upload-artifact@v7.0.2
-        id: package
+
+  installer:
+    name: installer (${{ matrix.arch }})
+    needs: installers
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            os: windows-latest
+          - arch: arm64
+            os: windows-11-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
         with:
-          name: Palim-windows
-          path: artifacts/app/
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/download-artifact@v5
+        with:
+          name: Palim-installers
+          path: artifacts/release
+      - name: Test the installer
+        shell: pwsh
+        run: ./scripts/test-installer.ps1 -Version $env:VERSION -Arch ${{ matrix.arch }}
       - name: Build Windows test driver
         id: driver
+        if: ${{ !cancelled() }}
         run: dotnet build scripts/ci/Windows.csproj -c Release
       - name: Download published x64 installer
+        if: ${{ !cancelled() && matrix.arch == 'x64' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release download v1.0.0 --repo $env:GITHUB_REPOSITORY --pattern palim-1.0.0-x64-Setup.exe --dir artifacts/old
       - name: Upgrade installed 1.0.0 with two active backups
-        timeout-minutes: 12
-        run: dotnet run --no-build -c Release --project scripts/ci/Windows.csproj -- upgrade
-      - name: Resident CLI, locked file and long paths
-        if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
-        timeout-minutes: 8
-        run: dotnet run --no-build -c Release --project scripts/ci/Windows.csproj -- cli
-      - name: Resident backup through localhost UNC admin share
-        if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
-        timeout-minutes: 5
-        run: dotnet run --no-build -c Release --project scripts/ci/Windows.csproj -- unc
-      - name: MCP JSON-RPC permissions
-        if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
-        timeout-minutes: 8
+        if: ${{ !cancelled() && matrix.arch == 'x64' && steps.driver.outcome == 'success' }}
         run: |
-          $failed = @()
-          foreach ($level in 'ReadOnly', 'Write', 'Execute') {
-            dotnet run --no-build -c Release --project scripts/ci/Windows.csproj -- mcp $level
-            if ($LASTEXITCODE) { $failed += $level }
-          }
-          if ($failed) { throw "MCP failed for $failed" }
-      - name: Load icons and capture notification area
-        if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
-        timeout-minutes: 6
-        run: dotnet run --no-build -c Release --project scripts/ci/Windows.csproj -- tray
+          Expand-Archive artifacts/release/palim-$env:VERSION-x64.zip artifacts/publish-x64
+          ./scripts/ci/run.ps1 upgrade
+      # The other jobs cover x64. There is no arm64 build besides the installed one.
+      - name: Use the installed arm64 app
+        if: ${{ !cancelled() && matrix.arch == 'arm64' && steps.driver.outcome == 'success' }}
+        run: |
+          $setup = Start-Process -Wait -PassThru "artifacts/release/palim-$env:VERSION-arm64-Setup.exe" '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/DIR=`"$PWD\artifacts\app`""
+          if ($setup.ExitCode) { throw "Setup ended with $($setup.ExitCode)." }
+          ./scripts/ci/run.ps1 cli 'mcp Execute' startup editor drives crash 'ui ja A light'
       - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
-          name: Windows-checks
+          name: Installer-${{ matrix.arch }}-checks
           path: artifacts/checks/
           retention-days: 14
+          if-no-files-found: ignore
 
-  ui:
-    needs: windows
-    if: ${{ !cancelled() && needs.windows.outputs.packaged == 'success' }}
-    runs-on: windows-latest
+  windows:
+    name: windows (${{ matrix.name }})
+    needs: app
     strategy:
       fail-fast: false
       matrix:
-        language: [ja, en]
-        theme: [light, dark]
+        include:
+          # Resident CLI, a network share, MCP permissions and the notification area.
+          - name: resident
+            checks: "cli unc 'mcp ReadOnly' 'mcp Write' 'mcp Execute' tray"
+          # Starting beside other commands, and files an editor holds open.
+          - name: startup
+            checks: startup editor
+          # Drives that disappear, return or fill up.
+          - name: drives
+            checks: drives
+          # Processes killed while copying.
+          - name: crash
+            checks: crash
+          - name: ui ja light
+            checks: "'ui ja A light' 'ui ja B light' 'ui ja C light'"
+          - name: ui ja dark
+            checks: "'ui ja A dark' 'ui ja B dark' 'ui ja C dark'"
+          - name: ui en light
+            checks: "'ui en A light' 'ui en B light' 'ui en C light'"
+          - name: ui en dark
+            checks: "'ui en A dark' 'ui en B dark' 'ui en C dark'"
+          # Warnings, missing destinations, reviews and headings.
+          - name: states A
+            checks: "'states ja A light'"
+          - name: states B
+            checks: "'states en B dark'"
+          - name: states C
+            checks: "'states ja C light'"
+    runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -100,24 +167,14 @@ jobs:
         with:
           name: Palim-windows
           path: artifacts/app
-      - name: Build UI Automation driver
-        id: driver
+      - name: Build Windows test driver
         run: dotnet build scripts/ci/Windows.csproj -c Release
-      - name: Exercise layout A and restore workflows
-        if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
-        timeout-minutes: 8
-        run: dotnet run --no-build -c Release --project scripts/ci/Windows.csproj -- ui ${{ matrix.language }} A ${{ matrix.theme }}
-      - name: Exercise layout B and restore workflows
-        if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
-        timeout-minutes: 8
-        run: dotnet run --no-build -c Release --project scripts/ci/Windows.csproj -- ui ${{ matrix.language }} B ${{ matrix.theme }}
-      - name: Exercise layout C and restore workflows
-        if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
-        timeout-minutes: 8
-        run: dotnet run --no-build -c Release --project scripts/ci/Windows.csproj -- ui ${{ matrix.language }} C ${{ matrix.theme }}
+      - name: Check
+        shell: pwsh
+        run: ./scripts/ci/run.ps1 ${{ matrix.checks }}
       - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
-          name: UI-${{ matrix.language }}-${{ matrix.theme }}
+          name: ${{ matrix.name }} checks
           path: artifacts/checks/
           retention-days: 14

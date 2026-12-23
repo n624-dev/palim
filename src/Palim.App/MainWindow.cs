@@ -249,19 +249,16 @@ public sealed class MainWindow : Window
     /// <summary>900×680 at the screen's scale, but never larger than or outside the area above the taskbar.</summary>
     private void SizeToScreen(IntPtr window)
     {
-        var scale = GetDpiForWindow(window) / 96.0;
-        int width = (int)(900 * scale), height = (int)(680 * scale);
         var monitor = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
         if (!GetMonitorInfo(MonitorFromWindow(window, 2 /* nearest */), ref monitor))
         {
-            AppWindow.Resize(new Windows.Graphics.SizeInt32(width, height));
+            var (wide, tall) = WindowPlacement.Size(GetDpiForWindow(window));
+            AppWindow.Resize(new Windows.Graphics.SizeInt32(wide, tall));
             return;
         }
         var work = monitor.Work;
-        width = Math.Min(width, work.Right - work.Left);
-        height = Math.Min(height, work.Bottom - work.Top);
-        var x = Math.Clamp(AppWindow.Position.X, work.Left, work.Right - width);
-        var y = Math.Clamp(AppWindow.Position.Y, work.Top, work.Bottom - height);
+        var (x, y, width, height) = WindowPlacement.Fit(GetDpiForWindow(window), AppWindow.Position.X, AppWindow.Position.Y,
+            work.Left, work.Top, work.Right, work.Bottom);
         AppWindow.MoveAndResize(new Windows.Graphics.RectInt32(x, y, width, height));
     }
 

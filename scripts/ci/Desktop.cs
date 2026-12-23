@@ -8,7 +8,7 @@ partial class Smoke
     static extern nint LoadImageW(nint instance, string name, uint type, int width, int height, uint flags);
     [DllImport("user32.dll")] static extern bool DestroyIcon(nint icon);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    static extern nint FindWindowEx(nint parent, nint after, string className, string? title);
+    static extern nint FindWindowEx(nint parent, nint after, string? className, string? title);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(nint handle);
     [DllImport("user32.dll")] static extern bool GetWindowRect(nint handle, out Rectangle rect);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(nint handle);

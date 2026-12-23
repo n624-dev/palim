@@ -1148,6 +1148,27 @@ var tests = new (string Name, Func<Task> Run)[]
         Equal(0, (await f.Engine.SyncAsync()).Copied);
         Equal(3, (await f.Engine.ReadHistoryAsync()).Count(e => e.Kind == HistoryKind.Updated));
     }),
+    ("A scan saves the state once, not once per file", async () =>
+    {
+        using var f = new Fixture(root);
+        for (var i = 0; i < 20; i++) f.Write($"{i:00}", "old");
+        await f.Engine.InitializeAsync();
+        await f.Engine.ResumeAsync();
+        await f.Engine.SyncAsync();
+        for (var i = 0; i < 20; i++) f.Write($"{i:00}", "new");
+        var path = Path.Combine(f.Profile.StateDirectory, "state.json");
+        var before = File.ReadAllText(path);
+        var files = 0;
+        f.Engine.Progress += progress =>
+        {
+            if (progress?.CurrentFile == null) return;
+            files++;
+            Equal(before, File.ReadAllText(path)); // Every save stores a new state.
+        };
+        Equal(20, (await f.Engine.SyncAsync()).Copied);
+        Equal(20, files);
+        False(before == File.ReadAllText(path));
+    }),
     ("A changing source holds only that file until stable", async () =>
     {
         using var f = new Fixture(root);
@@ -2747,6 +2768,54 @@ var tests = new (string Name, Func<Task> Run)[]
         await Throws(() => f.Engine.DeleteSnapshotAsync(good.Id));
         Equal(2, Directory.GetFiles(Path.Combine(store, "manifests")).Length);
         Equal(2, Directory.GetFiles(Path.Combine(store, "blobs")).Length);
+    }),
+    ("The in-use warning time applies to files that already wait", async () =>
+    {
+        var area = Path.Combine(root, "iw");
+        var catalog = new FolderCatalog(Path.Combine(area, "a"));
+        var p = catalog.Propose(Directory.CreateDirectory(Path.Combine(area, "s")).FullName, Path.Combine(area, "b"), new());
+        catalog.Add(p);
+        File.WriteAllText(Path.Combine(p.SourceDirectory, "x"), "one");
+        using (var engine = new BackupEngine(p)) await engine.InitializeAsync();
+        using var held = new FileStream(Path.Combine(p.SourceDirectory, "x"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        using (var engine = new BackupEngine(p))
+        {
+            await engine.ResumeAsync();
+            await engine.SyncAsync();
+        }
+        var path = Path.Combine(p.StateDirectory, "state.json");
+        foreach (var (hours, warns) in new[] { (0.5, 1), (2.0, 2), (9.0, 3), (25.0, 4), (73.0, 5) })
+        {
+            // Waiting since then, as far as the saved state knows.
+            var state = JsonFiles.Read<BackupState>(path);
+            state.PendingFiles = [state.PendingFiles.Single() with { SinceUtc = DateTimeOffset.UtcNow.AddHours(-hours) }];
+            JsonFiles.Write(path, state);
+            await using var session = new FolderSession(catalog, p);
+            await session.StartAsync();
+            for (var i = 0; i < 200 && session.Health == FolderHealth.Copying; i++) await Task.Delay(50);
+            foreach (var warning in Enum.GetValues<InUseWarning>())
+            {
+                catalog.InUseWarning = warning;
+                Equal((int)warning < warns ? FolderHealth.NeedsAttention : FolderHealth.UpToDate, session.Health);
+                Equal(1, session.PendingCount);
+            }
+            await session.ShutdownAsync();
+        }
+    }),
+    ("The window fits the screen at every scale", () =>
+    {
+        Equal((100, 50, 900, 680), WindowPlacement.Fit(96, 100, 50, 0, 0, 1920, 1040));
+        Equal((100, 50, 1800, 1360), WindowPlacement.Fit(192, 100, 50, 0, 0, 3840, 2080));
+        Equal((0, 0, 1366, 720), WindowPlacement.Fit(192, 100, 50, 0, 0, 1366, 720));
+        Equal((-1000, 40, 900, 680), WindowPlacement.Fit(96, -50, 0, -1920, 40, -100, 1040));
+        foreach (var dpi in new uint[] { 96, 120, 144, 168, 192, 240, 288, 480 })
+            foreach (var (left, top, right, bottom) in new[] { (0, 0, 1024, 728), (0, 48, 1366, 768), (-2560, -200, 0, 1240), (1920, 0, 5760, 2112) })
+                foreach (var (startX, startY) in new[] { (0, 0), (-9000, -9000), (9000, 9000), (left, bottom) })
+                {
+                    var (x, y, width, height) = WindowPlacement.Fit(dpi, startX, startY, left, top, right, bottom);
+                    True(x >= left && y >= top && x + width <= right && y + height <= bottom && width > 0 && height > 0);
+                }
+        return Task.CompletedTask;
     }),
     ("Long paths lose their middle and keep the folder name", () =>
     {

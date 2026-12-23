@@ -1,27 +1,40 @@
 using System.Text;
+using System.Threading.Tasks;
 
 partial class Smoke
 {
+    static int serial;
+
+    static Process StartMcp()
+    {
+        var utf8 = new UTF8Encoding(false);
+        return Process.Start(new ProcessStartInfo(Combine(App, "palim-cli.exe"), "mcp")
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true,
+            StandardInputEncoding = utf8, StandardOutputEncoding = utf8
+        })!;
+    }
+
+    static Task<string?> McpSend(Process server, string method, object parameters)
+    {
+        server.StandardInput.WriteLine(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = ++serial, method, @params = parameters }));
+        return server.StandardOutput.ReadLineAsync();
+    }
+
+    static JsonElement McpReply(Task<string?> pending)
+    {
+        var reply = JsonSerializer.Deserialize<JsonElement>(pending.WaitAsync(TimeSpan.FromSeconds(45)).GetAwaiter().GetResult()!);
+        Check(reply.GetProperty("jsonrpc").GetString() == "2.0" && reply.GetProperty("id").GetInt32() == serial, "Wrong MCP reply");
+        return reply.GetProperty("result");
+    }
+
     static void Mcp(McpPermission permission)
     {
         Seed(permission);
         Launch();
         var version = VersionPath();
-        var utf8 = new UTF8Encoding(false);
-        using var server = Process.Start(new ProcessStartInfo(Combine(App, "palim-cli.exe"), "mcp")
-        {
-            UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true,
-            StandardInputEncoding = utf8, StandardOutputEncoding = utf8
-        })!;
-        int serial = 0;
-        JsonElement Rpc(string method, object parameters)
-        {
-            server.StandardInput.WriteLine(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = ++serial, method, @params = parameters }));
-            var line = server.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(45)).GetAwaiter().GetResult();
-            var reply = JsonSerializer.Deserialize<JsonElement>(line!);
-            Check(reply.GetProperty("jsonrpc").GetString() == "2.0" && reply.GetProperty("id").GetInt32() == serial, method);
-            return reply.GetProperty("result");
-        }
+        using var server = StartMcp();
+        JsonElement Rpc(string method, object parameters) => McpReply(McpSend(server, method, parameters));
         try
         {
             Rpc("initialize", new { protocolVersion = "2025-11-25" }).GetProperty("capabilities").GetProperty("tools");

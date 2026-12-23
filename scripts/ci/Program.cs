@@ -13,9 +13,10 @@ partial class Smoke
     static readonly string Output = GetFullPath("artifacts/checks");
     static string App = GetFullPath("artifacts/app");
     static readonly string Source = Combine(Work, "source");
-    static readonly string Copy = Combine(Work, "copy");
+    static string Copy = Combine(Work, "copy");
     static string Data => Environment.GetEnvironmentVariable("PALIM_DATA")!;
     static string id = "", label = "";
+    static BackupProfile Profile = null!;
     static Process? resident;
 
     static int Main(string[] args)
@@ -26,7 +27,7 @@ partial class Smoke
         Directory.CreateDirectory(Output);
         Directory.CreateDirectory(Work);
         Environment.SetEnvironmentVariable("PALIM_DATA", Combine(Work, "data"));
-        Environment.SetEnvironmentVariable("PALIM_LANG", args[0] == "ui" ? args[1] : "en");
+        Environment.SetEnvironmentVariable("PALIM_LANG", args[0] is "ui" or "states" ? args[1] : "en");
         try
         {
             Log("Starting");
@@ -37,7 +38,12 @@ partial class Smoke
                 case "unc": Unc(); break;
                 case "mcp": Mcp(Enum.Parse<McpPermission>(args[1])); break;
                 case "ui": Ui(args[2], args[3]); break;
+                case "states": States(args[2], args[3]); break;
                 case "tray": Tray(); break;
+                case "crash": Crash(); break;
+                case "startup": Startup(); break;
+                case "editor": Editor(); break;
+                case "drives": Drives(); break;
                 default: throw new ArgumentException();
             }
             CloseApp();
@@ -131,6 +137,7 @@ partial class Smoke
         var destination = unc ? @"\\localhost\" + Copy.Replace(':', '$') : Copy;
         var profile = catalog.Propose(Source, destination, new()) with { QuietSeconds = 1, ScanIntervalSeconds = 8 };
         id = profile.Id;
+        Profile = profile;
         catalog.Add(profile);
         using var engine = new BackupEngine(profile);
         engine.InitializeAsync().GetAwaiter().GetResult();
@@ -141,9 +148,14 @@ partial class Smoke
     {
         resident = Start(Combine(App, "Palim.exe"), visible ? [] : ["--background"]);
         // A CLI call without a resident can silently run locally. Require the watcher first.
-        File.WriteAllText(Combine(Source, "note.txt"), "after");
-        Expect(Combine(Copy, "note.txt"), "after");
+        Copies("note.txt", "after");
         Wait("resident ready", () => Health() == "UpToDate");
+    }
+
+    static void Copies(string relative, string text)
+    {
+        File.WriteAllText(Combine(Source, relative), text);
+        Expect(Combine(Copy, relative), text);
     }
 
     static string Health() => Cli("status", id)[0].GetProperty("Health").GetString()!;
