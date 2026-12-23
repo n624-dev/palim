@@ -222,21 +222,30 @@ partial class Smoke
         });
         ShowWindow(window, 3);
         SetForegroundWindow(window);
-        // A new runner can still show the first questions of Windows over everything. Nobody will answer them.
+        Uncover();
+    }
+
+    // A new runner can still show the first questions of Windows, the Start menu and other offers over everything.
+    static void Uncover()
+    {
         if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true") return;
-        for (var until = DateTime.UtcNow.AddSeconds(20); DateTime.UtcNow < until; Thread.Sleep(500))
+        var clear = DateTime.UtcNow; // More can follow a while after the first one.
+        for (var until = DateTime.UtcNow.AddSeconds(60); DateTime.UtcNow < until; Thread.Sleep(500))
         {
-            GetWindowThreadProcessId(GetForegroundWindow(), out var pid);
-            if (pid == resident!.Id) return;
-            var front = Process.GetProcesses().FirstOrDefault(p => p.Id == pid)?.ProcessName; // It may have ended already.
-            foreach (var setup in Process.GetProcessesByName("WWAHost").Concat(Process.GetProcessesByName("UserOOBEBroker")))
+            var front = GetForegroundWindow();
+            GetWindowThreadProcessId(front, out var pid);
+            if (pid == resident!.Id && DateTime.UtcNow >= clear) return;
+            if (pid == resident.Id) continue;
+            var name = Process.GetProcesses().FirstOrDefault(p => p.Id == pid)?.ProcessName; // It may have ended already.
+            Log("Covered by " + name);
+            if (name is "WWAHost" or "UserOOBEBroker")
             {
-                Log("Closing " + setup.ProcessName);
-                try { setup.Kill(); } catch (Exception error) { Log(error.Message); }
+                foreach (var setup in Process.GetProcessesByName("WWAHost").Concat(Process.GetProcessesByName("UserOOBEBroker")))
+                    try { setup.Kill(); } catch (Exception error) { Log(error.Message); }
+                clear = DateTime.UtcNow.AddSeconds(20);
             }
-            // The Start menu opens after them.
-            if (front is "SearchHost" or "StartMenuExperienceHost")
-                System.Windows.Forms.SendKeys.SendWait("{ESC}");
+            else if (name is "SearchHost" or "StartMenuExperienceHost") System.Windows.Forms.SendKeys.SendWait("{ESC}");
+            else if (name is "WindowsTerminal") ShowWindow(front, 6);
             SetForegroundWindow(window);
         }
     }
@@ -318,6 +327,7 @@ partial class Smoke
     {
         Thread.Sleep(350);
         Alive();
+        Uncover();
         GetWindowThreadProcessId(GetForegroundWindow(), out var pid);
         Check(pid == resident!.Id, "Palim not in foreground, but " + Process.GetProcessById(pid).ProcessName);
         Capture(window, name);

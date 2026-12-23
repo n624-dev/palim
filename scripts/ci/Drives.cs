@@ -5,21 +5,38 @@ partial class Smoke
 {
     static string Problem() => Cli("status", id)[0].GetProperty("Problem").GetString() ?? "";
 
+    // What the app thought when a check failed.
+    static void Explain()
+    {
+        try
+        {
+            Log(Cli("status", id).ToString());
+            foreach (var line in File.ReadLines(Combine(Profile.StateDirectory, "activity.log")).TakeLast(20)) Log(line);
+        }
+        catch (Exception error) { Log("No status: " + error.Message); }
+    }
+
     // Destinations that go away and come back: a SUBST letter and removable volumes made from virtual disks.
-    static void Drives()
+    static void Drives(int rounds)
     {
         var failures = new List<string>();
         void Case(string name, Action test)
         {
             try { test(); CloseApp(); Log(name + " passed"); }
-            catch (Exception error) { failures.Add(name); Log($"{name} failed: {error.Message}\n{error.StackTrace}"); Stop(); }
+            catch (Exception error)
+            {
+                failures.Add(name);
+                Log($"{name} failed: {error.Message}\n{error.StackTrace}");
+                Explain();
+                Stop();
+            }
             Environment.SetEnvironmentVariable("PALIM_DATA", Combine(Work, "data-after-" + name));
             foreach (var folder in Directory.GetDirectories(Source)) Directory.Delete(folder, true);
             foreach (var file in Directory.GetFiles(Source)) File.Delete(file);
         }
         Case("subst", Substituted);
-        Case("ntfs", () => Removable("ntfs"));
-        Case("exfat", () => Removable("exfat"));
+        Case("ntfs", () => Removable("ntfs", rounds));
+        Case("exfat", () => Removable("exfat", rounds));
         Check(failures.Count == 0, "Failed: " + string.Join(", ", failures));
     }
 
@@ -55,7 +72,7 @@ partial class Smoke
         Check(process.ExitCode == 0, "diskpart failed: " + output);
     }
 
-    static void Removable(string format)
+    static void Removable(string format, int rounds)
     {
         var letter = FreeLetter();
         var disk = Combine(Work, format + ".vhd");
@@ -112,7 +129,8 @@ partial class Smoke
             Wait("resident ready", () => Health() == "UpToDate");
             Log(format + " recovered from a full drive");
 
-            Unplug(format, Detach, Attach);
+            // A half-written file stops the folder for a review, so nothing is left to pull out.
+            for (var round = 0; round < rounds && Health() == "UpToDate"; round++) Unplug($"{format} {round}", Detach, Attach);
         }
         finally
         {
@@ -129,6 +147,9 @@ partial class Smoke
         for (var i = 0; i < files; i++) File.WriteAllText(Combine(Source, $"f{i}"), Body(i, "old"));
         for (var i = 0; i < files; i++) Expect(Combine(Copy, $"f{i}"), Body(i, "old"));
         Wait("resident ready", () => Health() == "UpToDate");
+        int Listed(int file) => Cli("history", id).EnumerateArray().Count(row =>
+            row.GetProperty("RelativePath").GetString() == $"f{file}" && row.GetProperty("Kind").GetString() == "Updated");
+        var listed = Enumerable.Range(0, files).Select(Listed).ToArray();
         int Preserved() => Directory.GetDirectories(Profile.RecoveryDirectory, "backup-before-update-*").Length;
         var before = Preserved();
         for (var i = 0; i < files; i++) File.WriteAllText(Combine(Source, $"f{i}"), Body(i, "new"));
@@ -144,11 +165,10 @@ partial class Smoke
         var review = Health() != "UpToDate";
         Log($"{format} unplugged: {files - kept} of {files} touched, {torn} half-written, review: {review}");
         Check(!review || torn > 0, "Review without a half-written file: " + Problem());
-        var history = Cli("history", id).EnumerateArray().ToArray();
         for (var i = 0; i < files; i++)
         {
             if (contents[i] == Body(i, "old")) continue;
-            var rows = history.Count(row => row.GetProperty("RelativePath").GetString() == $"f{i}" && row.GetProperty("Kind").GetString() == "Updated");
+            var rows = Listed(i) - listed[i];
             Check(rows == 1, $"Previous version of f{i} is listed {rows} times");
         }
     }

@@ -1670,6 +1670,24 @@ var tests = new (string Name, Func<Task> Run)[]
             using var input = File.OpenRead(fixture.Source(name));
             return FileStamp.Read(input);
         }
+        // The same steps as the check of cached destinations above.
+        for (var i = 0; i < 40; i++)
+        {
+            using var other = new Fixture(root);
+            other.Write(name, "first");
+            await other.Engine.InitializeAsync();
+            await other.Engine.ResumeAsync();
+            await other.Engine.SyncAsync();
+            FileStamp Look() { using var input = File.OpenRead(other.Backup(name)); return FileStamp.Read(input); }
+            var old = Look();
+            other.WriteBackup(name, "other");
+            File.SetLastWriteTimeUtc(other.Backup(name), old.LastWriteUtc);
+            var equal = Look().Matches(old);
+            var apart = (Look().ChangeTime - old.ChangeTime) / 10000.0;
+            try { await other.Engine.SyncAsync(); }
+            catch (SafetyException) { if (equal || i < 3) Console.WriteLine($"     {i}: rejected, same times: {equal}, {apart} ms apart"); continue; }
+            Console.WriteLine($"     {i}: NOT REJECTED, same times: {equal}, {apart} ms apart, {other.Engine.Status.Mode}, pending: {string.Join(", ", other.Engine.Status.PendingFiles)}");
+        }
         var same = 0;
         for (var i = 1; i <= 60; i++)
         {

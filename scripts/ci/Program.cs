@@ -43,7 +43,7 @@ partial class Smoke
                 case "crash": Crash(args.Length > 1 ? int.Parse(args[1]) : 30); break;
                 case "startup": Startup(); break;
                 case "editor": Editor(); break;
-                case "drives": Drives(); break;
+                case "drives": Drives(args.Length > 1 ? int.Parse(args[1]) : 1); break;
                 default: throw new ArgumentException();
             }
             CloseApp();

@@ -143,7 +143,7 @@ jobs:
             checks: startup editor
           # Drives that disappear, return or fill up.
           - name: drives
-            checks: drives
+            checks: "'drives 3'"
           # Processes killed while copying.
           - name: crash
             checks: crash
