@@ -33,7 +33,7 @@ internal static class SnapshotView
                     : L.F($"読めない{error.Files.Count}件を除いて保存しますか？");
                 var names = new ListView
                 {
-                    ItemsSource = error.Files.Select(f => $"{f.RelativePath} — {f.Reason}").ToArray(),
+                    ItemsSource = error.Files.Select(Ui.Pending).ToArray(),
                     SelectionMode = ListViewSelectionMode.None, Width = 480, Height = 240
                 };
                 if (!await window.AskAsync(title, names, L.T("除いて保存"))) return;

@@ -149,7 +149,7 @@ internal static class HomeViews
     private static Task ShowPendingAsync(MainWindow window, FolderSession session) =>
         window.ShowListAsync(session.LastSuccessfulScanUtc is { } at
                 ? L.F($"保留中（最後の完了 {at.ToLocalTime():M/d H:mm}）") : L.T("保留中"),
-            session.PendingFiles.Select(f => $"{f.RelativePath} — {f.Reason}").ToArray());
+            session.PendingFiles.Select(Ui.Pending).ToArray());
 
     private static async Task KeepComputerVersionAsync(MainWindow window, FolderSession session)
     {

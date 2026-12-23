@@ -104,6 +104,10 @@ internal static class Ui
         return holder;
     }
 
+    /// <summary>One line of a pending list. Most reasons already name the file.</summary>
+    public static string Pending(PendingFile file) => file.Reason.Contains(file.RelativePath, StringComparison.OrdinalIgnoreCase)
+        ? file.Reason : $"{file.RelativePath} — {file.Reason}";
+
     /// <summary>A screen title for one folder. A shared name gets its destination on a second line.</summary>
     public static FrameworkElement Heading(FolderSession session, TextBlock title) =>
         session.Name == session.FolderName ? title : Stack(2, title, PathText(session.Profile.BackupDirectory, "Sub"));
