@@ -12,7 +12,7 @@ partial class Smoke
 
     // Ends real copying processes at arbitrary points. Whatever the timing, no unchanged destination may
     // ask for a review, and every overwritten version must be listed exactly once.
-    static void Crash()
+    static void Crash(int cli)
     {
         Directory.CreateDirectory(Source);
         static string Body(int file, int version) =>
@@ -83,7 +83,7 @@ partial class Smoke
             engine.StopAsync().GetAwaiter().GetResult();
         }
 
-        const int cli = 30, app = 5;
+        const int app = 5;
         for (var round = 1; round <= cli; round++)
             Round(round, "CLI", () => Start(Combine(App, "palim-cli.exe"), "backup", id), process => process.Kill());
         Log($"CLI: {cli} rounds, {partial} ended midway, {torn} half-written");

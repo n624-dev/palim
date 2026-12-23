@@ -21,15 +21,40 @@ partial class Smoke
         ChangedDestination();
         ManyChanges();
         TwoDestinations(layout);
+        ChangedTheme(theme == "light");
     });
+
+    // Windows can change its colors while the app runs. The window's own buttons must stay visible.
+    static void ChangedTheme(bool light)
+    {
+        SetTheme(!light);
+        (int Background, int Contrast) Look()
+        {
+            GetWindowRect(window, out var rect);
+            using var bitmap = new System.Drawing.Bitmap(130, 24);
+            using (var graphics = System.Drawing.Graphics.FromImage(bitmap))
+                graphics.CopyFromScreen(rect.Width - 140, rect.Y + 6, 0, 0, bitmap.Size);
+            var gray = Enumerable.Range(0, 130).SelectMany(x => Enumerable.Range(0, 24).Select(y => (int)(bitmap.GetPixel(x, y).GetBrightness() * 255))).ToArray();
+            return (gray[0], gray.Max() - gray.Min());
+        }
+        Wait("new colors", () => Look().Background > 128 != light);
+        Thread.Sleep(2000);
+        Shot("changed-theme");
+        Check(Look().Contrast > 100, $"Window buttons are hard to see: {Look()}");
+    }
 
     static void Close() => Click("#CloseButton");
 
     static void Resident()
     {
         using var run = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
-        void Toggle() => ((TogglePattern)Find("Windows の起動時に自動で常駐する").GetCurrentPattern(TogglePattern.Pattern)).Toggle();
+        // The switch's own name also says whether it is on.
+        void Toggle() => ((TogglePattern)AutomationElement.FromHandle(window)
+            .FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.IsTogglePatternAvailableProperty, true))
+            .Cast<AutomationElement>().Single(e => e.Current.Name.StartsWith(T("Windows の起動時に自動で常駐する")))
+            .GetCurrentPattern(TogglePattern.Pattern)).Toggle();
         Click("設定");
+        Find("使用中のファイルの警告", ControlType.ComboBox);
         Toggle();
         Wait("startup registered", () => run.GetValue("Palim") as string == $"\"{Combine(App, "Palim.exe")}\" --background");
         Toggle();

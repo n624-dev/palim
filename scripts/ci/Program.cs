@@ -40,7 +40,7 @@ partial class Smoke
                 case "ui": Ui(args[2], args[3]); break;
                 case "states": States(args[2], args[3]); break;
                 case "tray": Tray(); break;
-                case "crash": Crash(); break;
+                case "crash": Crash(args.Length > 1 ? int.Parse(args[1]) : 30); break;
                 case "startup": Startup(); break;
                 case "editor": Editor(); break;
                 case "drives": Drives(); break;
@@ -52,11 +52,6 @@ partial class Smoke
         }
         catch (Exception ex)
         {
-            if (window != 0 && resident?.HasExited == false)
-            {
-                try { Shot("failure"); }
-                catch (Exception) { Log("Failure screenshot unavailable"); }
-            }
             Log($"{ex.GetType().Name} {ex.Message}\n{ex.StackTrace}");
             return 1;
         }

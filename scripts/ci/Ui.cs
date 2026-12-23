@@ -134,6 +134,13 @@ partial class Smoke
         TakeOver(other);
     });
 
+    static void SetTheme(bool light)
+    {
+        using var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        key.SetValue("AppsUseLightTheme", light ? 1 : 0);
+        NotifyThemeChange();
+    }
+
     static void WithTheme(string theme, Action test)
     {
         SetProcessDpiAwarenessContext(-4);
@@ -142,9 +149,15 @@ partial class Smoke
         var previous = key.GetValue(preference);
         try
         {
-            key.SetValue(preference, theme == "light" ? 1 : 0);
-            NotifyThemeChange();
+            SetTheme(theme == "light");
             test();
+        }
+        catch
+        {
+            // Before the colors change back.
+            try { CaptureScreen("failure"); }
+            catch (Exception) { Log("Failure screenshot unavailable"); }
+            throw;
         }
         finally
         {
@@ -289,7 +302,7 @@ partial class Smoke
         Thread.Sleep(350);
         Alive();
         GetWindowThreadProcessId(GetForegroundWindow(), out var pid);
-        Check(pid == resident!.Id, "Palim not in foreground");
+        Check(pid == resident!.Id, "Palim not in foreground, but " + Process.GetProcessById(pid).ProcessName);
         Capture(window, name);
     }
 }

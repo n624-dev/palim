@@ -29,6 +29,12 @@ partial class Smoke
         Check(GetWindowRect(handle, out var rect), "Window bounds");
         rect = Rectangle.FromLTRB(rect.X, rect.Y, rect.Width, rect.Height);
         rect.Intersect(System.Windows.Forms.SystemInformation.VirtualScreen);
+        CaptureScreen(name, rect);
+    }
+
+    static void CaptureScreen(string name, Rectangle? area = null)
+    {
+        var rect = area ?? System.Windows.Forms.SystemInformation.VirtualScreen;
         using var bitmap = new Bitmap(rect.Width, rect.Height);
         using var graphics = Graphics.FromImage(bitmap);
         graphics.CopyFromScreen(rect.Location, Point.Empty, bitmap.Size);

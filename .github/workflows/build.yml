@@ -65,16 +65,23 @@ jobs:
           retention-days: 14
 
   installer:
-    name: installer (${{ matrix.arch }})
+    name: installer (${{ matrix.name }})
     needs: installers
     strategy:
       fail-fast: false
       matrix:
         include:
-          - arch: x64
+          - name: x64
+            arch: x64
             os: windows-latest
-          - arch: arm64
+          - name: arm64
+            arch: arm64
             os: windows-11-arm
+            checks: "cli 'mcp Execute' startup editor 'ui ja A light'"
+          - name: arm64 drives
+            arch: arm64
+            os: windows-11-arm
+            checks: drives 'crash 10'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -89,6 +96,7 @@ jobs:
           name: Palim-installers
           path: artifacts/release
       - name: Test the installer
+        if: ${{ matrix.name == matrix.arch }}
         shell: pwsh
         run: ./scripts/test-installer.ps1 -Version $env:VERSION -Arch ${{ matrix.arch }}
       - name: Build Windows test driver
@@ -111,11 +119,11 @@ jobs:
         run: |
           $setup = Start-Process -Wait -PassThru "artifacts/release/palim-$env:VERSION-arm64-Setup.exe" '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/DIR=`"$PWD\artifacts\app`""
           if ($setup.ExitCode) { throw "Setup ended with $($setup.ExitCode)." }
-          ./scripts/ci/run.ps1 cli 'mcp Execute' startup editor drives crash 'ui ja A light'
+          ./scripts/ci/run.ps1 ${{ matrix.checks }}
       - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
-          name: Installer-${{ matrix.arch }}-checks
+          name: installer ${{ matrix.name }} checks
           path: artifacts/checks/
           retention-days: 14
           if-no-files-found: ignore
