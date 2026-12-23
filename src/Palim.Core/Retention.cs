@@ -27,7 +27,14 @@ public sealed partial class BackupEngine
         finally { gate.Release(); }
     }
 
-    // Called during construction or under the engine gate. A restore may still need any
+    internal async Task CheckStartupRetentionAsync()
+    {
+        await gate.WaitAsync().ConfigureAwait(false);
+        try { await Task.Run(() => CheckRetention(default)).ConfigureAwait(false); }
+        finally { gate.Release(); }
+    }
+
+    // Called under the engine gate. A restore may still need any
     // version in recovery, including its input, staged files and rollback copies.
     private void CheckRetention(CancellationToken token)
     {

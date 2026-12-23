@@ -14,7 +14,7 @@ A Windows tray app that copies your working folders to another folder, such as o
 - Deleting at the source keeps the copy.
 - Choose what is copied by extension, folder name, file size and `.gitignore`.
 - Add several folders, and copy one folder to more than one place.
-- A file another program holds open is listed as pending while the others keep copying.
+- A file another program holds open is listed as pending while the others keep copying, and is copied once closed.
 
 **Restoring**
 
@@ -57,9 +57,21 @@ Any ordinary folder works, except the top of a drive or a share. A folder on a n
 
 Copying and restoring have been tested with OneDrive and a network share. Disconnection of a share, other sync folders such as Dropbox, and external drives have not.
 
+### Files in use and warnings
+
+A file that is merely in use is counted while Palim stays green and waits. If it cannot be copied for long, Palim asks for attention.
+
+| Situation | Warns after |
+|---|---|
+| Another app is using the file | 24 hours (Settings: immediately, 1 hour, 8 hours, 3 days or never) |
+| Access is denied | 15 minutes |
+| A file and a folder of the same name collide, and the like | Immediately |
+
 ## Restoring files
 
 Restoring stops automatic copying and keeps what you had before.
+
+If some files cannot be read when you save a snapshot, Palim asks whether to save it without them.
 
 **From the current copy**
 
@@ -92,6 +104,8 @@ Use `palim-cli`, installed beside Palim. Run `palim-cli list` to find folder IDs
 `PreservedPath` comes from the output of `history`. Add `--json` for JSON output.
 
 `palim-cli mcp` runs an MCP server over stdio. Choose in Settings what AI tools may do, and only connect clients you trust.
+
+The setting limits only what goes through MCP. An AI that can run commands can call `palim-cli` directly.
 
 | Setting | Allowed |
 |---|---|

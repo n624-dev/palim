@@ -253,6 +253,8 @@ public static class Translations
         ["戻しました"] = "Restored",
         ["{0}件を戻しました。\nほかに戻すものがなければ「復元を終える」を押してください。"] =
             "Files restored: {0}\nIf there is nothing else to restore, choose \"Finish restore\".",
+        ["コピー先に接続できません"] = "The destination is unavailable",
+        ["自動コピーを停止したまま復元を終えますか？"] = "Finish restoring and leave automatic copying stopped?",
         ["復元を終える"] = "Finish restore",
         ["あとで続ける"] = "Continue later",
         ["{0}: 戻すファイルにチェックしてください"] = "{0}: check the files to restore",

@@ -209,6 +209,16 @@ public static class PathSafety
         return $"{data.VolumeSerialNumber:X8}:{data.FileIndexHigh:X8}{data.FileIndexLow:X8}";
     }
 
+    internal static bool StillAtPath(FileStream file)
+    {
+        EnsureSingleLinkForWrite(file.Name);
+        if (OperatingSystem.IsWindows())
+            return GetFileInformationByHandle(file.SafeFileHandle, out var data)
+                && WindowsIdentity(file.Name) == $"{data.VolumeSerialNumber:X8}:{data.FileIndexHigh:X8}{data.FileIndexLow:X8}";
+        return OperatingSystem.IsLinux()
+            && new FileInfo($"/proc/self/fd/{file.SafeFileHandle.DangerousGetHandle()}").LinkTarget == file.Name;
+    }
+
     public static void EnsureSingleLinkForWrite(string path)
     {
         EnsureNoLinks(path);

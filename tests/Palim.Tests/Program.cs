@@ -277,6 +277,8 @@ var tests = new (string Name, Func<Task> Run)[]
             True(Directory.Exists(old) && Directory.Exists(middle));
             catalog.SetRetention(settings);
         }
+        using (var engine = new BackupEngine(profile, catalog))
+            True(Directory.Exists(old) && Directory.Exists(middle));
         await using var reopened = new FolderSession(catalog, profile);
         Equal(new RetentionPreview(4, 0, 0), await reopened.Engine.PreviewRetentionAsync(settings));
         False(Directory.Exists(old) || Directory.Exists(middle));
@@ -459,6 +461,15 @@ var tests = new (string Name, Func<Task> Run)[]
         var skipped = entries.Single(e => e.RelativePath == "locked" && e.Kind == HistoryKind.Added);
         True(f.Engine.GetPreservedPath(skipped) == null);
         False((await f.Engine.VerifyIntegrityAsync()).HistoryComplete);
+        f.Reopen();
+        await f.Engine.ResumeAsync();
+        await f.Engine.SyncAsync();
+        f.Reopen();
+        True((await f.Engine.VerifyIntegrityAsync()).HistoryComplete);
+        var recovered = (await f.Engine.ReadHistoryAsync()).Single(e => e.PreservedPath == skipped.PreservedPath);
+        await f.Engine.BeginRestoreAsync();
+        await f.Engine.ApplyRestoreAsync(await f.Engine.PrepareHistoryRestoreAsync(recovered));
+        Equal("old", f.ReadSource("locked"));
     }),
     ("Missing history reads dated recovery files in memory and refuses unsafe paths", async () =>
     {
@@ -906,7 +917,9 @@ var tests = new (string Name, Func<Task> Run)[]
             var summary = SourceSummary.Read(fixture.Profile.SourceDirectory, new FileFilter());
             Equal(2, summary.Included.Count);
             Equal("first.txt", summary.PendingFiles.Single().RelativePath);
-            Equal(2, (await fixture.Engine.PreviewAsync()).Count(c => c.Action == L.T("保留中")));
+            var preview = await fixture.Engine.PreviewAsync();
+            Equal(2, preview.Count(c => c.Action == L.T("保留中") && !c.CanSelectForRestore));
+            Equal("third.txt", preview.Single(c => c.CanSelectForRestore).RelativePath);
             var checkpoint = await fixture.Engine.InitializeAsync();
             Equal("two", File.ReadAllText(Path.Combine(checkpoint, "second.txt")));
             Equal("three", fixture.ReadBackup("third.txt"));
@@ -972,6 +985,9 @@ var tests = new (string Name, Func<Task> Run)[]
         };
         await Throws(() => f.Engine.InitializeAsync());
         Equal("first", f.ReadBackup("a"));
+        var journal = Directory.GetFiles(f.Profile.StateDirectory, "initial-*.jsonl").Single();
+        var unrelated = Path.Combine(f.Profile.StateDirectory, $"initial-{Guid.NewGuid():N}.jsonl");
+        File.WriteAllText(unrelated, "unrelated");
         f.Reopen();
         f.Write("a", "edited");
         f.Write("b", "edited");
@@ -985,6 +1001,9 @@ var tests = new (string Name, Func<Task> Run)[]
         await f.Engine.InitializeAsync();
         Equal("edited", f.ReadBackup("a"));
         Equal("last", f.ReadBackup("c"));
+        False(File.Exists(journal));
+        Equal(unrelated, Directory.GetFiles(f.Profile.StateDirectory, "initial-*.jsonl").Single());
+        Equal("unrelated", File.ReadAllText(unrelated));
     }),
     ("Interrupted new backup publication retries without review", async () =>
     {
@@ -2189,6 +2208,19 @@ var tests = new (string Name, Func<Task> Run)[]
         using var input = new MemoryStream([1, 2, 3]);
         ThrowsSync(() => FolderCatalog.PublishMissing(input, source, "x", FileInventory.Hash(input)));
         Equal("created meanwhile", f.ReadSource("x"));
+        False(Directory.EnumerateFiles(source, ".msys-backup-takeover-*.tmp").Any());
+        string? replacement = null;
+        var undone = false;
+        ThrowsSync(() => FolderCatalog.PublishMissing(input, source, "y", FileInventory.Hash(input), (stage, _) =>
+        {
+            replacement = f.Source(stage);
+            File.Move(replacement, f.Source("moved"));
+            File.WriteAllText(replacement, "unrelated");
+            return () => undone = true;
+        }));
+        True(undone);
+        Equal("unrelated", File.ReadAllText(replacement!));
+        False(File.Exists(f.Source("y")));
         return Task.CompletedTask;
     }),
     ("Partial restore survives restart and another success until specifically confirmed", async () =>
@@ -2340,6 +2372,28 @@ var tests = new (string Name, Func<Task> Run)[]
         True((await f.Engine.VerifyIntegrityAsync()).HistoryComplete);
         Equal(1, (await f.Engine.VerifyIntegrityAsync()).MissingCount);
     }),
+    ("Offline file restore keeps resume intent and local restore finishes stopped", async () =>
+    {
+        var (catalog, source, backup, marker) = TakeoverFolders(root);
+        File.Delete(marker);
+        var profile = catalog.Propose(source, backup, new());
+        catalog.Add(profile);
+        var file = Path.Combine(source, "file");
+        File.WriteAllText(file, "original");
+        await using var session = new FolderSession(catalog, profile);
+        await session.InitializeAndStartAsync();
+        await session.ShutdownAsync();
+        Directory.Move(backup, backup + "-off");
+        await Throws(() => session.BeginRestoreAsync());
+        True(session.ShouldResume());
+        var version = (await session.Engine.ReadHistoryAsync()).Single();
+        File.WriteAllText(file, "edited");
+        await session.ApplyPreparedAsync(async () => await session.Engine.PrepareHistoryRestoreAsync(version));
+        await session.Engine.CompleteRestoreAsync();
+        Equal("original", File.ReadAllText(file));
+        Equal(BackupMode.Stopped, session.Engine.Status.Mode);
+        False(session.ShouldResume());
+    }),
     ("Local snapshot and history restore offline and Restored points to the previous source", async () =>
     {
         using var f = new Fixture(root);
@@ -2350,7 +2404,9 @@ var tests = new (string Name, Func<Task> Run)[]
         var snapshot = await f.Engine.CreateSnapshotAsync();
         Directory.Move(f.Profile.BackupDirectory, Path.Combine(f.Root, "off"));
         f.Reopen();
-        await f.Engine.BeginRestoreAsync();
+        await Throws(() => f.Engine.BeginRestoreAsync());
+        Equal(BackupMode.Stopped, f.Engine.Status.Mode);
+        await f.Engine.BeginRestoreAsync(local: true);
         await Throws(() => f.Engine.PrepareRestoreAsync(["x"]));
         await f.Engine.ApplyRestoreAsync(await f.Engine.PrepareHistoryRestoreAsync(entry));
         Equal("initial", f.ReadSource("x"));
@@ -2362,6 +2418,10 @@ var tests = new (string Name, Func<Task> Run)[]
         Equal("snap", File.ReadAllText(f.Engine.GetPreservedPath(restored)!));
         await f.Engine.ApplyRestoreAsync(await f.Engine.PrepareSnapshotRestoreAsync(snapshot.Id));
         Equal("snap", f.ReadSource("x"));
+        await f.Engine.CompleteRestoreAsync();
+        f.Reopen();
+        Equal(BackupMode.Stopped, f.Engine.Status.Mode);
+        await Throws(() => f.Engine.ResumeAsync());
         False(Directory.Exists(f.Profile.BackupDirectory));
     }),
     ("Command returns the applied receipt with a warning when completion fails", async () =>

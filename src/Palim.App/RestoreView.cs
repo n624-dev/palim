@@ -7,29 +7,36 @@ namespace Palim.App;
 /// <summary>Pick files, check what will change, done.</summary>
 internal static class RestoreView
 {
-    public static void Open(MainWindow window, FolderSession session) => window.Run(async () =>
-    {
-        await session.BeginRestoreAsync();
-        await ShowAsync(window, session);
-    });
+    public static void Open(MainWindow window, FolderSession session) => window.Run(() => ShowAsync(window, session));
 
     private static async Task ShowAsync(MainWindow window, FolderSession session)
     {
+        if (session.Engine.Status.Mode == BackupMode.Restoring && !Directory.Exists(session.Profile.BackupDirectory))
+        {
+            if (await window.AskAsync(L.T("コピー先に接続できません"), L.T("自動コピーを停止したまま復元を終えますか？"), L.T("復元を終える")))
+                await FinishAsync(window, session);
+            return;
+        }
         var changes = await Task.Run(() => session.Engine.PreviewAsync());
+        await session.BeginRestoreAsync();
         var boxes = changes.OrderBy(c => c.RelativePath, StringComparer.OrdinalIgnoreCase).Select(c =>
         {
-            var state = Ui.Text(Label(c.Action), "Sub");
+            var state = Ui.Text(c.CanSelectForRestore ? Label(c.Action) : L.T("保留中"), "Sub");
             var path = Ui.Text(c.RelativePath);
-            return new CheckBox { Tag = c.RelativePath, Content = Ui.Columns(16, (path, 0), (state, -1)), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch };
+            return new CheckBox
+            {
+                IsEnabled = c.CanSelectForRestore, Tag = c, Content = Ui.Columns(16, (path, 0), (state, -1)),
+                HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch
+            };
         }).ToArray();
         var list = new ListView { SelectionMode = ListViewSelectionMode.None };
         var search = new TextBox { PlaceholderText = L.T("ファイル名で絞り込む") };
-        var deleted = changes.Where(c => c.Action == "削除済み・バックアップ保持").Select(c => c.RelativePath)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var deletedOnly = new CheckBox { Content = L.F($"削除したファイルだけ（{deleted.Count}件）"), MinWidth = 0 };
+        var deleted = changes.Count(c => c.Action == "削除済み・バックアップ保持");
+        var deletedOnly = new CheckBox { Content = L.F($"削除したファイルだけ（{deleted}件）"), MinWidth = 0 };
         // Searching a folder name and checking everything shown restores a whole folder.
-        CheckBox[] Visible() => boxes.Where(b => ((string)b.Tag).Contains(search.Text, StringComparison.OrdinalIgnoreCase)
-            && (deletedOnly.IsChecked != true || deleted.Contains((string)b.Tag))).ToArray();
+        CheckBox[] Visible() => boxes.Where(b => b.Tag is FileChange row
+            && row.RelativePath.Contains(search.Text, StringComparison.OrdinalIgnoreCase)
+            && (deletedOnly.IsChecked != true || row.Action == "削除済み・バックアップ保持")).ToArray();
         void Filter()
         {
             list.Items.Clear();
@@ -41,7 +48,11 @@ internal static class RestoreView
         void Choose(string text, bool value)
         {
             var item = new MenuFlyoutItem { Text = text };
-            item.Click += (_, _) => { foreach (var box in Visible()) box.IsChecked = value; };
+            item.Click += (_, _) =>
+            {
+                foreach (var box in Visible())
+                    if (box.Tag is FileChange { CanSelectForRestore: true }) box.IsChecked = value;
+            };
             more.Items.Add(item);
         }
         Choose(L.T("表示中をすべて選ぶ"), true);
@@ -60,7 +71,8 @@ internal static class RestoreView
         }));
         var apply = Ui.Button(L.T("チェックしたファイルを確認"), () => window.Run(async () =>
         {
-            var paths = boxes.Where(b => b.IsChecked == true).Select(b => (string)b.Tag).ToArray();
+            var paths = boxes.Where(b => b.IsChecked == true).Select(b => (FileChange)b.Tag)
+                .Where(c => c.CanSelectForRestore).Select(c => c.RelativePath).ToArray();
             if (paths.Length == 0) throw new SafetyException(L.T("戻すファイルにチェックを付けてください。"));
             var plan = await Task.Run(() => session.Engine.PrepareRestoreAsync(paths, input));
             if (!await window.AskAsync(L.F($"{paths.Length}件を戻します。大丈夫ですか？"), Review(plan), L.T("退避して戻す"))) return;
@@ -143,13 +155,13 @@ internal static class RestoreView
             await session.Engine.ConfirmPartialRestoreAsync(stopped);
         }
         try { await Task.Run(() => session.Engine.CompleteRestoreAsync()); }
-        catch (SafetyException error)
+        catch (DestinationChangedException error)
         {
             if (!await window.AskAsync(L.T("コピー先に違いがあります"), L.F($"{error.Message}\n\nパソコンの内容を正として終了しますか？\nコピー先にある内容は、退避してから上書きします。"), L.T("終了する"))) return;
             var folder = await Task.Run(() => session.Engine.PreserveDestinationAndReconcileAsync());
             window.Model.Write(L.T("コピー先の変更の退避先: ") + folder);
         }
-        if (await window.AskAsync(L.T("復元を終えました"), L.T("バックアップを再開しますか？"), L.T("再開する"), L.T("あとで"))) await session.StartAsync();
+        if (Directory.Exists(session.Profile.BackupDirectory) && await window.AskAsync(L.T("復元を終えました"), L.T("バックアップを再開しますか？"), L.T("再開する"), L.T("あとで"))) await session.StartAsync();
         window.ShowHome();
     }
 }

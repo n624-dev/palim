@@ -35,17 +35,63 @@ public sealed partial class BackupEngine
         finally { gate.Release(); }
     }
 
+    private List<HistoryEntry>? incompleteImports;
+
+    private static bool IsIncompleteImport(HistoryEntry entry) =>
+        entry is { PreservedPath: not null, Hash: null, PreservedHash: null, Length: 0 };
+
     private IEnumerable<HistoryEntry?> ReadJournal(CancellationToken token)
     {
+        // A later successful import supersedes its placeholder, including after a crash.
+        var gaps = new Dictionary<string, HistoryEntry>();
         foreach (var line in File.ReadLines(JournalPath))
         {
             token.ThrowIfCancellationRequested();
             HistoryEntry? entry = null;
             try { entry = JsonSerializer.Deserialize<HistoryEntry>(line, JournalOptions); }
             catch (JsonException) { } // A crash fragment may remain between good lines after restart.
-            yield return entry != null && !string.IsNullOrWhiteSpace(entry.RelativePath) && Enum.IsDefined(entry.Kind)
-                ? entry : null;
+            if (entry == null || string.IsNullOrWhiteSpace(entry.RelativePath) || !Enum.IsDefined(entry.Kind))
+            {
+                yield return null;
+                continue;
+            }
+            if (IsIncompleteImport(entry))
+            {
+                gaps[entry.PreservedPath!] = entry;
+                continue;
+            }
+            if (entry.PreservedPath != null && entry.PreservedHash != null) gaps.Remove(entry.PreservedPath);
+            yield return entry;
         }
+        foreach (var gap in gaps.Values) yield return gap;
+    }
+
+    private void RetryImports(CancellationToken token)
+    {
+        if (state.HasIncompleteImports == false) return;
+        try
+        {
+            incompleteImports ??= ReadJournal(token).OfType<HistoryEntry>().Where(IsIncompleteImport).ToList();
+        }
+        catch (Exception error) when (IsReadError(error)) { return; }
+
+        for (var i = incompleteImports.Count - 1; i >= 0; i--)
+        {
+            token.ThrowIfCancellationRequested();
+            var gap = incompleteImports[i];
+            try
+            {
+                var path = ResolvePreservedPath(gap);
+                if (path == null) continue;
+                PathSafety.EnsureSingleLinkForWrite(path);
+                using var file = FileInventory.OpenStable(path);
+                var hash = FileInventory.Hash(file);
+                AppendHistory(gap with { Hash = hash, PreservedHash = hash, Length = file.Length });
+                incompleteImports.RemoveAt(i);
+            }
+            catch (Exception error) when (IsReadError(error)) { }
+        }
+        state.HasIncompleteImports = incompleteImports.Count != 0;
     }
 
     private static bool SamePath(string left, string right) =>
@@ -53,6 +99,7 @@ public sealed partial class BackupEngine
 
     public string? GetPreservedPath(HistoryEntry entry)
     {
+        if (string.IsNullOrEmpty(entry.PreservedHash)) return null;
         var path = ResolvePreservedPath(entry);
         if (path == null) return null;
         PathSafety.EnsureSingleLinkForWrite(path);
@@ -61,7 +108,7 @@ public sealed partial class BackupEngine
 
     private string? ResolvePreservedPath(HistoryEntry entry)
     {
-        if (entry.PreservedPath == null || string.IsNullOrEmpty(entry.PreservedHash)) return null;
+        if (entry.PreservedPath == null) return null;
         var parts = entry.PreservedPath.Split(['/', '\\'], 2);
         if (parts.Length != 2 || !TryFolder(parts[0], out var kind, out _) || kind != entry.Kind
             || !SamePath(parts[1], entry.RelativePath)) return null;
@@ -124,10 +171,16 @@ public sealed partial class BackupEngine
         {
             using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                foreach (var entry in ImportHistory(token)) WriteEntry(stream, entry);
+                incompleteImports = [];
+                foreach (var entry in ImportHistory(token))
+                {
+                    if (IsIncompleteImport(entry)) incompleteImports.Add(entry);
+                    WriteEntry(stream, entry);
+                }
                 stream.Flush(true);
             }
             File.Move(temporary, JournalPath);
+            state.HasIncompleteImports = incompleteImports.Count != 0;
         }
         finally { File.Delete(temporary); }
     }

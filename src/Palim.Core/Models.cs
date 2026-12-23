@@ -51,6 +51,7 @@ public sealed class BackupState
     public Dictionary<string, FileRecord> Files { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public List<Guid> InitialJournals { get; set; } = [];
     public List<string> Directories { get; set; } = [];
+    public bool? HasIncompleteImports { get; set; }
     public List<HistoryEntry> PendingHistory { get; set; } = [];
     public List<PendingRestore> PendingRestores { get; set; } = [];
     public HashSet<string> PurgedRecoveryFolders { get; set; } = [];
@@ -100,6 +101,8 @@ public sealed record BackupOwner(string ProfileId, string SourceIdentity, string
 public sealed record FileChange(string RelativePath, string Action, string? SourceHash, string? BackupHash)
 {
     public PendingFile? Pending { get; init; }
+    [JsonIgnore]
+    public bool CanSelectForRestore => Pending == null;
 }
 public sealed record ScanResult(IReadOnlyList<FileChange> Changes, int Copied, int RetainedDeleted, DateTimeOffset CompletedUtc);
 public sealed record SnapshotFile(string RelativePath, string Hash, long Length);
@@ -120,6 +123,7 @@ public sealed class RestoreReceipt
 }
 
 public class SafetyException(string message) : IOException(message);
+public sealed class DestinationChangedException(string message) : SafetyException(message);
 
 public static class JsonFiles
 {

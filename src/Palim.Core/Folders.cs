@@ -201,11 +201,14 @@ public sealed partial class FolderSession : IAsyncDisposable
         Open(maintenance);
     }
 
+    private Task startupRetention = Task.CompletedTask;
+
     private void Open(bool maintenance = true)
     {
         try
         {
             engine = new BackupEngine(Profile, catalog, maintenance) { ReadSensitivity = () => catalog.MassChangeSensitivity };
+            if (maintenance) startupRetention = engine.CheckStartupRetentionAsync();
             worker = new BackupWorker(engine);
             engine.Message += Forward;
             engine.Progress += value => { progress = value; Changed?.Invoke(); };
@@ -292,10 +295,10 @@ public sealed partial class FolderSession : IAsyncDisposable
         await EnterRestoreAsync();
     }
 
-    private async Task EnterRestoreAsync()
+    private async Task EnterRestoreAsync(bool local = false)
     {
+        await Task.Run(() => Engine.BeginRestoreAsync(local));
         Remember(false);
-        await Task.Run(() => Engine.BeginRestoreAsync());
         Changed?.Invoke();
     }
 
@@ -313,7 +316,7 @@ public sealed partial class FolderSession : IAsyncDisposable
         RestoreReceipt? receipt = null;
         try
         {
-            if (entered) await EnterRestoreAsync();
+            if (entered) await EnterRestoreAsync(local: true);
             var plan = await prepare();
             if (plan != null) receipt = await Task.Run(() => Engine.ApplyRestoreAsync(plan));
             return receipt;
@@ -355,6 +358,7 @@ public sealed partial class FolderSession : IAsyncDisposable
     private async Task CloseAsync()
     {
         if (worker != null) await worker.DisposeAsync();
+        await startupRetention;
         engine?.Dispose();
         worker = null;
         engine = null;

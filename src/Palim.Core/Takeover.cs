@@ -236,18 +236,39 @@ public sealed partial class FolderCatalog
 
     // Keep interrupted writes under the reserved name skipped by FileInventory.
     internal static void PublishMissing(Stream input, string root, string relative, string expectedHash,
-        Action<string, string?>? beforePublish = null)
+        Func<string, string?, Action>? beforePublish = null)
     {
         var stage = Path.Combine(root, $"{StagePrefix}{Guid.NewGuid():N}.tmp");
-        using (var output = new FileStream(stage, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+        using var output = new FileStream(stage, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Delete);
+        Action? undoIntent = null;
+        var recording = false;
+        try
         {
             input.CopyTo(output);
             output.Flush(true);
             if (FileInventory.Hash(output) != expectedHash) throw new SafetyException(L.T("コピー後の照合に失敗しました。"));
-            beforePublish?.Invoke(Path.GetFileName(stage), FileStamp.Read(output).FileId);
+            if (beforePublish != null)
+            {
+                var fileId = FileStamp.Read(output).FileId;
+                recording = true;
+                undoIntent = beforePublish(Path.GetFileName(stage), fileId);
+                recording = false;
+            }
+            if (!PathSafety.StillAtPath(output)) throw new SafetyException(L.T("コピー後の照合に失敗しました。"));
+            File.Move(stage, PathSafety.Resolve(root, relative), overwrite: false);
         }
-        PathSafety.EnsureSingleLinkForWrite(stage);
-        File.Move(stage, PathSafety.Resolve(root, relative), overwrite: false);
+        catch
+        {
+            // An outstanding initial-copy intent needs its stage as evidence of failure.
+            if (recording) throw;
+            undoIntent?.Invoke();
+            try
+            {
+                if (PathSafety.StillAtPath(output)) File.Delete(stage);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { }
+            throw;
+        }
     }
 
     private void Claim(TakeoverPreview preview, CancellationToken token)
