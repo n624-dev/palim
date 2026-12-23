@@ -50,11 +50,10 @@ public sealed partial class BackupEngine
     }
 
     private void RecordScan(string relative, HistoryKind kind, string? hash, long length,
-        string? preserved = null, string? preservedHash = null, bool commit = false)
+        string? preserved = null, string? preservedHash = null)
     {
         var entry = NewEntry(relative, kind, hash, length, preserved, preservedHash);
         state.PendingHistory.Add(entry);
-        if (commit) Save(); // Commit the destination and its journal obligation together.
         TryAppend(entry);
     }
 
@@ -68,19 +67,15 @@ public sealed partial class BackupEngine
             state.PendingHistory.RemoveAll(written.Contains);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return; }
-        foreach (var entry in state.PendingHistory.ToArray())
-        {
-            token.ThrowIfCancellationRequested();
-            TryAppend(entry);
-        }
-        Save();
+        if (state.PendingHistory.Count == 0) Save();
+        else FlushHistory();
     }
 
     private void TryAppend(HistoryEntry entry)
     {
         try
         {
-            AppendHistory(entry);
+            AppendHistory([entry]);
             state.PendingHistory.Remove(entry);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)

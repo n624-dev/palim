@@ -53,6 +53,10 @@ public sealed class BackupState
     public List<string> Directories { get; set; } = [];
     public bool? HasIncompleteImports { get; set; }
     public List<HistoryEntry> PendingHistory { get; set; } = [];
+    /// <summary>Names the only write journal that may be replayed onto this state.</summary>
+    public Guid? SyncJournal { get; set; }
+    /// <summary>Interrupted writes to compare with the destination once it can be read.</summary>
+    public List<HistoryEntry> UnsettledWrites { get; set; } = [];
     public List<PendingRestore> PendingRestores { get; set; } = [];
     public HashSet<string> PurgedRecoveryFolders { get; set; } = [];
 }

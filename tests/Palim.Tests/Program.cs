@@ -1019,6 +1019,135 @@ var tests = new (string Name, Func<Task> Run)[]
         Equal("complete", f.ReadBackup("new"));
         Equal(BackupMode.Running, f.Engine.Status.Mode);
     }),
+    ("A crash at any point of a scan keeps copying and lists each previous version once", async () =>
+    {
+        // Destination of the last intent, whether the history was already appended, and the expected outcome.
+        foreach (var (written, appended, torn) in new[] { ("old b", false, false), ("new b", false, false),
+            ("new b", true, false), ("old b", false, true) })
+        {
+            using var f = await CrashedScan(root, written, appended, torn);
+            var history = (await f.Engine.ReadHistoryAsync()).Where(e => e.Kind == HistoryKind.Updated).ToArray();
+            Equal(written == "new b" ? 2 : 1, history.Length);
+            foreach (var name in new[] { "a", "b", "c" }) f.Write(name, "next " + name);
+            await f.Engine.ResumeAsync();
+            Equal(3, (await f.Engine.SyncAsync()).Copied);
+            Equal(BackupMode.Running, f.Engine.Status.Mode);
+            f.Reopen();
+            history = (await f.Engine.ReadHistoryAsync()).Where(e => e.Kind == HistoryKind.Updated).ToArray();
+            string Versions(string name) => string.Join(",", history.Where(e => e.RelativePath == name).Reverse()
+                .Select(e => File.ReadAllText(f.Engine.GetPreservedPath(e)!)));
+            Equal("old a,new a", Versions("a"));
+            Equal(written == "new b" ? "old b,new b" : "old b", Versions("b"));
+            Equal("old c", Versions("c"));
+            Equal("next b", f.ReadBackup("b"));
+            True((await f.Engine.VerifyIntegrityAsync()).HistoryComplete);
+            False(Directory.GetFiles(f.Profile.StateDirectory, "sync-*").Any());
+        }
+    }),
+    ("A half-written destination asks for review and still lists the previous version", async () =>
+    {
+        using var f = await CrashedScan(root, "ne");
+        await Throws(() => f.Engine.ResumeAsync());
+        Equal(BackupMode.NeedsReview, f.Engine.Status.Mode);
+        Equal("ne", f.ReadBackup("b"));
+        f.Reopen();
+        var entry = (await f.Engine.ReadHistoryAsync()).Single(e => e.RelativePath == "b" && e.Kind == HistoryKind.Updated);
+        Equal("old b", File.ReadAllText(f.Engine.GetPreservedPath(entry)!));
+        await f.Engine.PreserveDestinationAndReconcileAsync();
+        await f.Engine.ResumeAsync();
+        await f.Engine.SyncAsync();
+        Equal("new b", f.ReadBackup("b"));
+        Equal(2, (await f.Engine.ReadHistoryAsync()).Count(e => e.RelativePath == "b" && e.Kind == HistoryKind.Updated));
+    }),
+    ("A crashed scan still detects later destination changes", async () =>
+    {
+        using var f = await CrashedScan(root, "new b");
+        f.WriteBackup("a", "external");
+        await Throws(() => f.Engine.ResumeAsync());
+        Equal(BackupMode.NeedsReview, f.Engine.Status.Mode);
+        Equal("external", f.ReadBackup("a"));
+    }),
+    ("A crashed scan settles after the destination returns", async () =>
+    {
+        using var f = await CrashedScan(root, "new b");
+        var away = Path.Combine(f.Root, "away");
+        Directory.Move(f.Profile.BackupDirectory, away);
+        f.Reopen();
+        await Throws(() => f.Engine.ResumeAsync());
+        var entry = (await f.Engine.ReadHistoryAsync()).Single(e => e.RelativePath == "b" && e.Kind == HistoryKind.Updated);
+        Equal("old b", File.ReadAllText(f.Engine.GetPreservedPath(entry)!));
+        Directory.Move(away, f.Profile.BackupDirectory);
+        f.Reopen();
+        Equal(0, (await f.Engine.VerifyIntegrityAsync()).Problems.Count);
+        await f.Engine.ResumeAsync();
+        Equal(1, (await f.Engine.SyncAsync()).Copied);
+        Equal(1, (await f.Engine.ReadHistoryAsync()).Count(e => e.RelativePath == "b" && e.Kind == HistoryKind.Updated));
+    }),
+    ("A crash after publishing a new file accepts it even if the source changed", async () =>
+    {
+        foreach (var published in new[] { true, false })
+        {
+            using var f = new Fixture(root);
+            await f.Engine.InitializeAsync();
+            await f.Engine.ResumeAsync();
+            f.Write("a", "first");
+            f.Write("b", "second");
+            var crash = CaptureAt(f, "b");
+            await f.Engine.SyncAsync();
+            File.Delete(f.Backup("b"));
+            if (!published) File.Delete(f.Backup("a"));
+            crash(null);
+            f.Write("a", "edited");
+            await f.Engine.ResumeAsync();
+            Equal(2, (await f.Engine.SyncAsync()).Copied);
+            Equal("edited", f.ReadBackup("a"));
+            Equal(published ? 1 : 0, (await f.Engine.ReadHistoryAsync()).Count(e => e.Kind == HistoryKind.Updated));
+        }
+    }),
+    ("A stopped scan saves the copies it finished", async () =>
+    {
+        using var f = new Fixture(root);
+        foreach (var name in new[] { "a", "b" }) f.Write(name, "old");
+        await f.Engine.InitializeAsync();
+        await f.Engine.ResumeAsync();
+        foreach (var name in new[] { "a", "b" }) f.Write(name, "new");
+        void Stop(CopyProgress? progress) { if (progress?.CurrentFile == "b") throw new IOException("Interrupted"); }
+        f.Engine.Progress += Stop;
+        await Throws(() => f.Engine.SyncAsync());
+        f.Engine.Progress -= Stop;
+        False(Directory.GetFiles(f.Profile.StateDirectory, "sync-*").Any());
+        Equal(1, (await f.Engine.ReadHistoryAsync()).Count(e => e.Kind == HistoryKind.Updated));
+        Equal(1, (await f.Engine.SyncAsync()).Copied);
+        Equal(2, (await f.Engine.ReadHistoryAsync()).Count(e => e.Kind == HistoryKind.Updated));
+        Equal(BackupMode.Running, f.Engine.Status.Mode);
+    }),
+    ("A leftover write journal never applies to a state saved after it", async () =>
+    {
+        using var f = new Fixture(root);
+        foreach (var name in new[] { "a", "b" }) f.Write(name, "one");
+        await f.Engine.InitializeAsync();
+        await f.Engine.ResumeAsync();
+        foreach (var name in new[] { "a", "b" }) f.Write(name, "two");
+        string? journal = null;
+        var bytes = Array.Empty<byte>();
+        f.Engine.Progress += progress =>
+        {
+            if (progress?.CurrentFile != "b" || journal != null) return;
+            journal = Directory.GetFiles(f.Profile.StateDirectory, "sync-*.jsonl").Single();
+            using var input = new FileStream(journal, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var copy = new MemoryStream();
+            input.CopyTo(copy);
+            bytes = copy.ToArray();
+        };
+        await f.Engine.SyncAsync();
+        f.Write("a", "three");
+        await f.Engine.SyncAsync();
+        File.WriteAllBytes(journal!, bytes); // As if removing it had failed.
+        f.Reopen();
+        await f.Engine.ResumeAsync();
+        Equal(0, (await f.Engine.SyncAsync()).Copied);
+        Equal(3, (await f.Engine.ReadHistoryAsync()).Count(e => e.Kind == HistoryKind.Updated));
+    }),
     ("A changing source holds only that file until stable", async () =>
     {
         using var f = new Fixture(root);
@@ -2638,6 +2767,60 @@ foreach (var (name, run) in tests)
 }
 Console.WriteLine($"{tests.Length - failures.Count}/{tests.Length} tests passed. Isolated fixtures: {root}");
 return failures.Count == 0 ? 0 : 1;
+
+static string[] ScanFiles(Fixture f) => [.. Directory.GetFiles(f.Profile.StateDirectory, "state.json"),
+    .. Directory.GetFiles(f.Profile.StateDirectory, "history.jsonl"), .. Directory.GetFiles(f.Profile.StateDirectory, "sync-*.jsonl")];
+
+// Remember the management files as they are just before the named file is copied. The returned
+// action puts them back and reopens the engine, as if the process had been killed there.
+static Action<Action?> CaptureAt(Fixture f, string name)
+{
+    var saved = new Dictionary<string, byte[]>();
+    f.Engine.Progress += progress =>
+    {
+        if (progress?.CurrentFile != name || saved.Count != 0) return;
+        foreach (var path in ScanFiles(f))
+        {
+            using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var copy = new MemoryStream();
+            input.CopyTo(copy);
+            saved.Add(path, copy.ToArray());
+        }
+    };
+    return adjust =>
+    {
+        f.Engine.Dispose();
+        foreach (var path in ScanFiles(f)) File.Delete(path);
+        foreach (var (path, bytes) in saved) File.WriteAllBytes(path, bytes);
+        True(ScanFiles(f).Length == 3);
+        adjust?.Invoke();
+        f.Reopen();
+    };
+}
+
+// Killed after copying a, with the given content in b and before reaching c.
+static async Task<Fixture> CrashedScan(string root, string written, bool appended = false, bool torn = false)
+{
+    var f = new Fixture(root);
+    string[] names = ["a", "b", "c"];
+    foreach (var name in names) f.Write(name, "old " + name);
+    await f.Engine.InitializeAsync();
+    await f.Engine.ResumeAsync();
+    foreach (var name in names) f.Write(name, "new " + name);
+    var crash = CaptureAt(f, "c");
+    await f.Engine.SyncAsync();
+    f.WriteBackup("b", written);
+    f.WriteBackup("c", "old c");
+    var history = Path.Combine(f.Profile.StateDirectory, "history.jsonl");
+    var rows = File.ReadAllLines(history).SkipLast(1).ToArray();
+    crash(() =>
+    {
+        if (appended) File.WriteAllLines(history, rows);
+        var journal = Directory.GetFiles(f.Profile.StateDirectory, "sync-*.jsonl").Single();
+        if (torn) File.WriteAllText(journal, File.ReadAllText(journal)[..^20]);
+    });
+    return f;
+}
 
 static (FolderCatalog, string, string, string) TakeoverFolders(string root)
 {

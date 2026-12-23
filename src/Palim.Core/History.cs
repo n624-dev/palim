@@ -26,7 +26,13 @@ public sealed partial class BackupEngine
         try
         {
             PathSafety.EnsureSingleLinkForWrite(JournalPath);
-            var history = File.Exists(JournalPath) ? ReadJournal(token).OfType<HistoryEntry>() : ImportHistory(token);
+            TrySettleWrites();
+            var history = (File.Exists(JournalPath) ? ReadJournal(token).OfType<HistoryEntry>() : ImportHistory(token)).ToList();
+            // An interrupted copy may not have reached the journal yet.
+            var known = history.ToHashSet();
+            var preserved = history.Select(e => e.PreservedPath).ToHashSet();
+            history.AddRange(state.PendingHistory.Concat(state.UnsettledWrites.Where(w => w.PreservedPath != null).Select(OutcomeUnknown))
+                .Where(e => !known.Contains(e) && (e.PreservedPath == null || !preserved.Contains(e.PreservedPath))));
             var entries = history
                 .Where(e => relativePath == null || SamePath(e.RelativePath, relativePath)).ToList();
             entries.Reverse();
@@ -86,7 +92,7 @@ public sealed partial class BackupEngine
                 PathSafety.EnsureSingleLinkForWrite(path);
                 using var file = FileInventory.OpenStable(path);
                 var hash = FileInventory.Hash(file);
-                AppendHistory(gap with { Hash = hash, PreservedHash = hash, Length = file.Length });
+                AppendHistory([gap with { Hash = hash, PreservedHash = hash, Length = file.Length }]);
                 incompleteImports.RemoveAt(i);
             }
             catch (Exception error) when (IsReadError(error)) { }
@@ -129,7 +135,7 @@ public sealed partial class BackupEngine
         string? preserved = null, string? preservedHash = null)
     {
         var entry = NewEntry(relative, kind, hash, length, preserved, preservedHash);
-        try { AppendHistory(entry); }
+        try { AppendHistory([entry]); }
         catch
         {
             state.PendingHistory.Add(entry);
@@ -142,7 +148,7 @@ public sealed partial class BackupEngine
         new(DateTimeOffset.UtcNow, relative, kind, hash, length,
             preserved == null ? null : Path.GetRelativePath(profile.RecoveryDirectory, preserved), preservedHash);
 
-    private void AppendHistory(HistoryEntry entry)
+    private void AppendHistory(IEnumerable<HistoryEntry> entries)
     {
         PathSafety.EnsureSingleLinkForWrite(JournalPath);
         using var stream = new FileStream(JournalPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
@@ -151,7 +157,7 @@ public sealed partial class BackupEngine
             stream.Seek(-1, SeekOrigin.End);
             if (stream.ReadByte() != '\n') stream.WriteByte((byte)'\n');
         }
-        WriteEntry(stream, entry);
+        foreach (var entry in entries) WriteEntry(stream, entry);
         stream.Flush(true);
     }
 

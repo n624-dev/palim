@@ -26,9 +26,10 @@ public sealed partial class BackupEngine
 
     private async Task<IntegrityReport> VerifyFilesAsync(IProgress<CopyProgress>? progress, CancellationToken token)
     {
+        TrySettleWrites();
         // Never create a journal or use freshly imported hashes as verification evidence.
         var history = new List<HistoryEntry>();
-        var complete = state.PendingHistory.Count == 0;
+        var complete = state.PendingHistory.Count == 0 && state.UnsettledWrites.Count == 0;
         try
         {
             PathSafety.EnsureSingleLinkForWrite(JournalPath);

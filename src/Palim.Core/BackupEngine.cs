@@ -45,10 +45,12 @@ public sealed partial class BackupEngine : IDisposable
                 || state.BackupDirectory != PathSafety.Normalize(profile.BackupDirectory))
                 throw new SafetyException(L.T("設定と管理記録が一致しません。既存の管理記録は上書きしません。"));
             state.Files = new Dictionary<string, FileRecord>(state.Files, StringComparer.OrdinalIgnoreCase);
+            ReplayWrites();
             // Earlier states only recorded completed scans, all of which were successful.
             if (state.PendingFiles.Count == 0) state.LastSuccessfulScanUtc ??= state.LastScanUtc;
             var held = new PendingSet(state.PendingFiles, keepPrevious: true);
-            var paths = state.Files.Keys.Union(state.PendingFiles.Select(f => f.RelativePath), StringComparer.OrdinalIgnoreCase);
+            var paths = state.Files.Keys.Union(state.PendingFiles.Select(f => f.RelativePath)
+                .Concat(state.UnsettledWrites.Select(w => w.RelativePath)), StringComparer.OrdinalIgnoreCase);
             foreach (var relative in paths)
             {
                 try { PathSafety.Resolve(profile.SourceDirectory, relative); }
@@ -67,7 +69,9 @@ public sealed partial class BackupEngine : IDisposable
             }
             foreach (var relative in state.Directories) PathSafety.Resolve(profile.SourceDirectory, relative);
             // Launching the application must not restart a previously running backup.
-            if (state.Mode == BackupMode.Running) { state.Mode = BackupMode.Stopped; if (maintenance) Save(); }
+            var running = state.Mode == BackupMode.Running;
+            if (running) state.Mode = BackupMode.Stopped;
+            if (maintenance && (running || unsavedWrites)) Save();
             UpdateStatus();
             RegisterSource();
         }
@@ -132,11 +136,10 @@ public sealed partial class BackupEngine : IDisposable
 
     // Only retire tracked journals after the completed state is durable. Older
     // journals without an ownership header are left alone.
-    private void RemoveInitialJournal(Guid id)
+    private static void RemoveJournal(string path, Guid id)
     {
         try
         {
-            var path = InitialJournal(id);
             PathSafety.EnsureSingleLinkForWrite(path);
             using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Delete);
             using var reader = new StreamReader(file);
@@ -229,7 +232,7 @@ public sealed partial class BackupEngine : IDisposable
             journal.Flush(true);
             state.InitialJournals.Add(id);
             Save();
-            foreach (var abandoned in obsolete) RemoveInitialJournal(abandoned);
+            foreach (var abandoned in obsolete) RemoveJournal(InitialJournal(abandoned), abandoned);
             foreach (var file in snapshot)
             {
                 token.ThrowIfCancellationRequested();
@@ -274,7 +277,7 @@ public sealed partial class BackupEngine : IDisposable
             state.Mode = BackupMode.Stopped;
             state.Notice = L.F($"初回のローカル退避: {checkpoint}。クラウドに同期する場合は、同期の状態も確認してください。");
             FinishScan(held);
-            foreach (var completed in completedJournals) RemoveInitialJournal(completed);
+            foreach (var completed in completedJournals) RemoveJournal(InitialJournal(completed), completed);
             Log(state.PendingFiles.Count == 0 ? L.T("初回退避とコピーを完了しました。自動コピーは停止中です。") : state.Notice!);
             return checkpoint;
         }
@@ -360,8 +363,11 @@ public sealed partial class BackupEngine : IDisposable
                         continue;
                     }
                     if (!WriteVerified(PathSafety.Resolve(stage, file.RelativePath), profile.BackupDirectory,
-                            existing, file.Hash, "backup-before-update", file.RelativePath, out var previous, held, record))
+                            existing, file.Hash, "backup-before-update", file.RelativePath, out _, held, record,
+                            beforeWrite: previous => BeginWrite(NewEntry(file.RelativePath,
+                                existing == null ? HistoryKind.Added : HistoryKind.Updated, file.Hash, file.Length, previous, existing))))
                     {
+                        CancelWrite();
                         RemoveCopyStage(stage, file.RelativePath, file.Hash, profile.SourceDirectory);
                         continue;
                     }
@@ -369,15 +375,13 @@ public sealed partial class BackupEngine : IDisposable
                     changes.Add(new FileChange(file.RelativePath, existing == null ? "新規コピー" : "更新", file.Hash, existing));
                     record.LastCopiedUtc = DateTimeOffset.UtcNow;
                     hashes.ConfirmSource(file.RelativePath, record);
-                    state.Files[file.RelativePath] = record;
-                    RecordScan(file.RelativePath, existing == null ? HistoryKind.Added : HistoryKind.Updated,
-                        file.Hash, file.Length, previous, existing, commit: true);
+                    CompleteWrite(record);
                     RemoveCopyStage(stage, file.RelativePath, file.Hash, profile.BackupDirectory);
                     continue;
                 }
                 if (record == null || record.DeletedFromSourceUtc != null)
                 {
-                    RecordScan(file.RelativePath, HistoryKind.Added, file.Hash, file.Length);
+                    state.PendingHistory.Add(NewEntry(file.RelativePath, HistoryKind.Added, file.Hash, file.Length, null, null));
                     state.Files[file.RelativePath] = new FileRecord { BackupHash = file.Hash, Length = file.Length, LastCopiedUtc = DateTimeOffset.UtcNow };
                 }
                 hashes.ConfirmSource(file.RelativePath, state.Files[file.RelativePath]);
@@ -393,7 +397,7 @@ public sealed partial class BackupEngine : IDisposable
                     }
                     if (record.DeletedFromSourceUtc == null)
                     {
-                        RecordScan(relative, HistoryKind.DeletedAtSource, record.BackupHash, record.Length);
+                        state.PendingHistory.Add(NewEntry(relative, HistoryKind.DeletedAtSource, record.BackupHash, record.Length, null, null));
                         record.DeletedFromSourceUtc = DateTimeOffset.UtcNow;
                     }
                     changes.Add(new FileChange(relative, "削除済み・バックアップ保持", null, record.BackupHash));
@@ -402,11 +406,14 @@ public sealed partial class BackupEngine : IDisposable
             AddPendingChanges(changes, held);
             state.LastScanUtc = DateTimeOffset.UtcNow;
             state.Notice = L.T("ローカルコピーの照合完了。クラウドに同期する場合は、同期の状態も確認してください。");
-            FinishScan(held);
+            CloseWrites();
+            FinishScan(held); // Commit the records and their history rows together.
+            FlushHistory();
             if (full) lastFullScanUtc = state.LastScanUtc;
             Log(state.PendingFiles.Count > 0 ? state.Notice! : L.F($"照合完了: コピー {copied} 件、削除済み保持 {state.Files.Values.Count(f => f.DeletedFromSourceUtc != null)} 件。"));
             return new ScanResult(changes, copied, state.Files.Values.Count(f => f.DeletedFromSourceUtc != null), state.LastScanUtc.Value);
         }
+        catch { AbandonWrites(); throw; }
         finally { Progress?.Invoke(null); gate.Release(); }
     }
 
@@ -641,6 +648,8 @@ public sealed partial class BackupEngine : IDisposable
             if (state.Mode == BackupMode.Running) throw new SafetyException(L.T("自動コピーを停止してください。"));
             ValidateRoots(true);
             EnsureJournal(token);
+            SettleWrites(null);
+            foreach (var entry in state.UnsettledWrites.ToArray()) KeepPreserved(entry);
             var recovery = NewRecoveryFolder("destination-before-reconcile");
             var updates = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
             foreach (var (relative, record) in state.Files)
@@ -745,6 +754,7 @@ public sealed partial class BackupEngine : IDisposable
                 return false;
             }
             hash = FileInventory.HashIfExists(path, cached);
+            SettleWrite(relative, hash);
             return true;
         }
         catch (Exception error) when (held != null && held.Record(relative, error))
@@ -764,6 +774,7 @@ public sealed partial class BackupEngine : IDisposable
 
     private void ValidateDestination(bool enterReview = true, PendingSet? held = null, bool useCache = false)
     {
+        SettleWrites(held);
         foreach (var (relative, record) in state.Files)
             if (TryDestinationHash(relative, held, out var hash, useCache ? record : null) && hash != record.BackupHash)
             {
@@ -800,23 +811,23 @@ public sealed partial class BackupEngine : IDisposable
 
     private bool WriteVerified(string stagedFile, string destinationRoot, string? expectedHash, string newHash,
         string purpose, string relative, out string? previous, PendingSet? held = null, FileRecord? copied = null,
-        Func<string, string?, Action>? beforePublish = null, Action? writing = null)
+        Func<string, string?, Action>? beforePublish = null, Action? writing = null, Action<string?>? beforeWrite = null)
     {
         try
         {
             using var input = FileInventory.OpenStable(stagedFile);
-            return WriteVerified(input, destinationRoot, expectedHash, newHash, purpose, relative, out previous, held, copied, beforePublish, writing);
+            return WriteVerified(input, destinationRoot, expectedHash, newHash, purpose, relative, out previous, held, copied, beforePublish, writing, beforeWrite);
         }
         catch (Exception error) { CopyError.At(error, relative, destinationRoot == profile.BackupDirectory ? CopyLocation.Destination : CopyLocation.Source); throw; }
     }
 
     internal bool WriteVerified(Stream input, string destinationRoot, string? expectedHash, string newHash,
         string purpose, string relative, out string? previous, PendingSet? held = null, FileRecord? copied = null,
-        Func<string, string?, Action>? beforePublish = null, Action? writing = null)
+        Func<string, string?, Action>? beforePublish = null, Action? writing = null, Action<string?>? beforeWrite = null)
     {
         if (FileInventory.Hash(input) != newHash) throw new SafetyException(L.T("コピー元の退避データが一致しません。"));
         previous = null;
-        FileStream stream;
+        FileStream? stream = null;
         var existed = expectedHash != null;
         try
         {
@@ -824,16 +835,18 @@ public sealed partial class BackupEngine : IDisposable
             if (held == null) Directory.CreateDirectory(Path.GetDirectoryName(destination)!); // Restore may recreate missing folders.
             PathSafety.EnsureSingleLinkForWrite(destination);
             if (File.Exists(destination) != existed) throw new SafetyException(L.F($"確認後にコピー先が変わりました: {relative}"));
-            if (!existed)
-            {
-                FolderCatalog.PublishMissing(input, destinationRoot, relative, newHash, beforePublish);
-                writing?.Invoke();
-                return true;
-            }
-            stream = new FileStream(destination, FileMode.Open,
+            if (existed) stream = new FileStream(destination, FileMode.Open,
                 FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.WriteThrough);
         }
         catch (Exception error) when (held != null && held.Record(relative, error)) { return false; }
+        if (stream == null)
+        {
+            beforeWrite?.Invoke(null); // Not a problem with this file, so never hold it.
+            try { FolderCatalog.PublishMissing(input, destinationRoot, relative, newHash, beforePublish); }
+            catch (Exception error) when (held != null && held.Record(relative, error)) { return false; }
+            writing?.Invoke();
+            return true;
+        }
         using var output = stream;
         var actual = FileInventory.Hash(output);
         if (actual != expectedHash) throw new SafetyException(L.F($"確認後にコピー先が変更されました。上書きしません: {relative}"));
@@ -848,6 +861,7 @@ public sealed partial class BackupEngine : IDisposable
             output.Position = 0;
         }
         catch (Exception error) { CopyError.At(error, relative, CopyLocation.Local); throw; }
+        beforeWrite?.Invoke(previous);
         try
         {
             writing?.Invoke();
@@ -871,12 +885,26 @@ public sealed partial class BackupEngine : IDisposable
 
     private void Save()
     {
+        // Outside a scan, everything in the journal is already part of the state. Retire it.
+        var journal = state.SyncJournal;
+        var retire = unsavedWrites && writes == null;
+        if (retire || journal == null) state.SyncJournal = Guid.NewGuid();
         try
         {
             PathSafety.EnsureSingleLinkForWrite(statePath);
             JsonFiles.Write(statePath, state);
         }
-        catch (Exception error) { CopyError.At(error, L.T("このPC"), CopyLocation.Local); throw; }
+        catch (Exception error)
+        {
+            state.SyncJournal = journal;
+            CopyError.At(error, L.T("このPC"), CopyLocation.Local);
+            throw;
+        }
+        if (retire)
+        {
+            unsavedWrites = false;
+            if (journal is { } id) RemoveJournal(WriteJournal(id), id);
+        }
         UpdateStatus();
     }
 
@@ -913,6 +941,7 @@ public sealed partial class BackupEngine : IDisposable
     public void Dispose()
     {
         lock (openEngines) openEngines.Remove(this);
+        writes?.Dispose();
         processLock.Dispose();
         gate.Dispose();
     }

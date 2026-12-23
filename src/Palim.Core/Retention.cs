@@ -38,7 +38,7 @@ public sealed partial class BackupEngine
     // version in recovery, including its input, staged files and rollback copies.
     private void CheckRetention(CancellationToken token)
     {
-        if (catalog == null || state.PendingHistory.Count != 0 || state.Mode == BackupMode.Restoring) return;
+        if (catalog == null || state.PendingHistory.Count != 0 || state.UnsettledWrites.Count != 0 || state.Mode == BackupMode.Restoring) return;
         var settings = catalog.Retention;
         var now = DateTimeOffset.UtcNow;
         if (lastRetention == settings && now < nextRetentionUtc) return;
