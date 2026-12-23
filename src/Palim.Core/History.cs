@@ -144,11 +144,23 @@ public sealed partial class BackupEngine
             {
                 token.ThrowIfCancellationRequested();
                 var relative = Path.GetRelativePath(folder, file);
-                try { PathSafety.EnsureSingleLinkForWrite(file); }
+                string? hash;
+                long length;
+                try
+                {
+                    PathSafety.EnsureSingleLinkForWrite(file);
+                    using var input = FileInventory.OpenStable(PathSafety.Resolve(folder, relative));
+                    hash = FileInventory.Hash(input);
+                    length = input.Length;
+                }
                 catch (SafetyException) { continue; }
-                using var input = FileInventory.OpenStable(PathSafety.Resolve(folder, relative));
-                var hash = FileInventory.Hash(input);
-                yield return new HistoryEntry(time, relative, kind, hash, input.Length,
+                catch (Exception error) when (IsReadError(error))
+                {
+                    // Keep the gap visible to integrity checks without authorizing a restore.
+                    hash = null;
+                    length = 0;
+                }
+                yield return new HistoryEntry(time, relative, kind, hash, length,
                     Path.GetRelativePath(profile.RecoveryDirectory, file), hash);
             }
         }

@@ -24,6 +24,7 @@ public sealed record FileInventory(IReadOnlyDictionary<string, SnapshotFile> Fil
         {
             if (entry is DirectoryInfo)
             {
+                if (excluded && !destination) continue;
                 PathSafety.Resolve(root, relative);
                 if (!excluded) directories.Add(relative);
                 continue;

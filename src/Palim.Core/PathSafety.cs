@@ -25,7 +25,23 @@ public static class PathSafety
 
         // A SUBST root can itself lie below the parent. Resolve the deepest
         // existing directory, keeping any suffix that has yet to be created.
-        if (ContainsPath(PhysicalPath(child), PhysicalPath(parent))) return true;
+        var physicalChild = PhysicalPath(child);
+        var physicalParent = PhysicalPath(parent);
+        if (physicalChild == null || physicalParent == null)
+            return WithinWithoutFinalNames(inner, outer, DriveTarget);
+        return ContainsPath(physicalChild, physicalParent) || WithinByIdentity(child, parent);
+    }
+
+    internal static bool WithinWithoutFinalNames(string child, string parent, Func<string, string> driveTarget)
+    {
+        // Expand SUBST so the ancestor walk also sees directories above the alias.
+        child = ExpandSubst(child, driveTarget);
+        parent = ExpandSubst(parent, driveTarget);
+        return ContainsPath(child, parent) || WithinByIdentity(child, parent);
+    }
+
+    private static bool WithinByIdentity(string child, string parent)
+    {
         if (!Directory.Exists(parent)) return false;
         var identity = WindowsIdentity(parent);
         for (string? path = Normalize(child); path != null; path = Path.GetDirectoryName(path))
@@ -38,7 +54,27 @@ public static class PathSafety
         || inner.StartsWith(Path.EndsInDirectorySeparator(outer) ? outer : outer + Path.DirectorySeparatorChar,
             StringComparison.OrdinalIgnoreCase);
 
-    private static string PhysicalPath(string path)
+    private static string ExpandSubst(string path, Func<string, string> target)
+    {
+        for (var depth = 0; path.Length >= 3 && path[1] == ':'; depth++)
+        {
+            if (depth >= 26) throw new Win32Exception(1142); // ERROR_TOO_MANY_LINKS
+            var device = target(path[..2]);
+            if (!device.StartsWith(@"\??\", StringComparison.Ordinal)) break;
+            path = Normalize(Path.Combine(device[4..], path[3..]));
+        }
+        return path;
+    }
+
+    private static string DriveTarget(string drive)
+    {
+        var buffer = new char[32768];
+        if (QueryDosDeviceW(drive, buffer, buffer.Length) == 0)
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return new string(buffer, 0, Array.IndexOf(buffer, '\0'));
+    }
+
+    private static string? PhysicalPath(string path)
     {
         var full = Normalize(path);
         for (string? dir = full; dir != null; dir = Path.GetDirectoryName(dir))
@@ -55,9 +91,12 @@ public static class PathSafety
             }
             if (length == 0 || length >= buffer.Length)
             {
+                var error = Marshal.GetLastWin32Error();
                 // SMB servers may not support normalized names. Compare ancestor IDs below.
                 if (ExpandMappedDrive(dir).StartsWith(@"\\", StringComparison.Ordinal)) return full;
-                throw new Win32Exception(Marshal.GetLastWin32Error());
+                // Invalid function, not supported, invalid parameter, or not implemented.
+                if (length == 0 && error is 1 or 50 or 87 or 120) return null;
+                throw new Win32Exception(error);
             }
             return Path.TrimEndingDirectorySeparator(Path.Combine(new string(buffer, 0, (int)length),
                 full[dir.Length..].TrimStart(Path.DirectorySeparatorChar)));
@@ -209,6 +248,8 @@ public static class PathSafety
     [DllImport("mpr.dll", CharSet = CharSet.Unicode)]
     private static extern int WNetGetConnectionW(string localName, [Out] char[] remoteName, ref int length);
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint QueryDosDeviceW(string device, [Out] char[] target, int length);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, [Out] char[] path, int length, uint flags);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
