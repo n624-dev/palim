@@ -47,6 +47,7 @@ public sealed record FileInventory(IReadOnlyDictionary<string, SnapshotFile> Fil
                 files.Add(relative, new SnapshotFile(relative, hashes?.Source(relative, input) ?? Hash(input), input.Length));
             }
             catch (Exception error) when (!excluded && held.Record(relative, error)) { }
+            catch (Exception error) { CopyError.At(error, relative, destination ? CopyLocation.Destination : CopyLocation.Source); throw; }
         }
         // "Only these" would otherwise mirror every empty folder.
         if (filter.Mode == FilterMode.Only)
@@ -88,14 +89,18 @@ public sealed record FileInventory(IReadOnlyDictionary<string, SnapshotFile> Fil
 
     internal static SnapshotFile? TryCapture(string root, string relative, string outputRoot, string? expectedHash, PendingSet? held, string? inputRelative = null)
     {
-        var target = PathSafety.Resolve(outputRoot, relative);
+        string target;
+        try { target = PathSafety.Resolve(outputRoot, relative); }
+        catch (Exception error) { CopyError.At(error, relative, CopyLocation.Local); throw; }
         FileStream stream;
         try { stream = OpenStable(PathSafety.Resolve(root, inputRelative ?? relative)); }
         catch (Exception error) when (held != null && held.Record(relative, error)) { return null; }
+        catch (Exception error) { CopyError.At(error, relative, CopyLocation.Source); throw; }
         using var input = stream;
         string hash;
         try { hash = Hash(input); }
         catch (Exception error) when (held != null && held.Record(relative, error)) { return null; }
+        catch (Exception error) { CopyError.At(error, relative, CopyLocation.Source); throw; }
         if (expectedHash != null && hash != expectedHash)
         {
             var message = L.F($"確認後にファイルが変更されました。再確認してください: {relative}");
@@ -103,12 +108,16 @@ public sealed record FileInventory(IReadOnlyDictionary<string, SnapshotFile> Fil
             held.Add(relative, message);
             return null;
         }
-        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-        using var output = new FileStream(target, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
-        input.CopyTo(output);
-        output.Flush(true);
-        if (Hash(output) != hash) throw new SafetyException(L.F($"退避データの照合に失敗しました: {relative}"));
-        return new SnapshotFile(relative, hash, output.Length);
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            using var output = new FileStream(target, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+            input.CopyTo(output);
+            output.Flush(true);
+            if (Hash(output) != hash) throw new SafetyException(L.F($"退避データの照合に失敗しました: {relative}"));
+            return new SnapshotFile(relative, hash, output.Length);
+        }
+        catch (Exception error) { CopyError.At(error, relative, CopyLocation.Local); throw; }
     }
 }
 
@@ -129,29 +138,23 @@ internal sealed class PendingSet
     // Only use for individual files. Enumeration, state and recovery errors must escape.
     public bool Record(string relative, Exception error)
     {
-        var code = error switch
+        if (error is SafetyException || error is not (IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception))
+            return false;
+        var cause = CopyError.Code(error) switch
         {
-            UnauthorizedAccessException => 5,
-            System.ComponentModel.Win32Exception native => native.NativeErrorCode,
-            IOException io when error is not SafetyException && io.HResult < 0 => io.HResult,
-            IOException { HResult: 11 } when !OperatingSystem.IsWindows() => 32,
-            _ => 0
+            5 => PendingCause.AccessDenied,
+            32 or 33 => PendingCause.InUse,
+            _ => PendingCause.Other
         };
-        var reason = code switch
-        {
-            5 or unchecked((int)0x80070005) => L.T("アクセスが拒否されました。"),
-            32 or 33 or unchecked((int)0x80070020) or unchecked((int)0x80070021) => L.T("ファイルが使用中です。"),
-            _ => null
-        };
-        if (reason == null) return false;
-        Add(relative, reason);
+        if (cause == PendingCause.Other) return false;
+        Add(relative, CopyError.Describe(error, relative), cause);
         return true;
     }
 
-    public void Add(string relative, string reason)
+    public void Add(string relative, string reason, PendingCause cause = PendingCause.Other)
     {
         var since = prior.GetValueOrDefault(relative)?.SinceUtc ?? DateTimeOffset.UtcNow;
-        current.TryAdd(relative, new PendingFile(relative, reason, since));
+        current.TryAdd(relative, new PendingFile(relative, reason, since) { Cause = cause });
     }
 }
 
@@ -194,7 +197,10 @@ internal sealed class SourceScan(FileFilter filter)
             if (filter.UseGitIgnore && !directory.Skipped)
                 foreach (var file in entries.OfType<FileInfo>())
                     if (file.Name.Equals(".gitignore", StringComparison.OrdinalIgnoreCase))
-                        ignore.Load(root, file, token);
+                    {
+                        try { ignore.Load(root, file, token); }
+                        catch (Exception error) { CopyError.At(error, Path.GetRelativePath(root, file.FullName), CopyLocation.Source); throw; }
+                    }
 
             foreach (var entry in entries)
             {

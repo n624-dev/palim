@@ -58,15 +58,20 @@ try
                 Console.WriteLine($"{row.GetProperty("Id")}  {row.GetProperty("SourceDirectory")} → {row.GetProperty("BackupDirectory")}");
                 if (row.TryGetProperty("Health", out var health))
                 {
+                    var waiting = row.TryGetProperty("PendingCount", out var count) ? count.GetInt32() : 0;
                     var label = health.GetString() switch
                     {
                         "Paused" => L.T("一時停止中"),
+                        "UpToDate" when waiting > 0 => FolderSession.WaitingText(waiting),
                         "UpToDate" => L.T("最新です"),
                         "Copying" => L.T("コピー中…"),
                         "Restoring" => L.T("復元の途中です"),
                         _ => L.T("確認が必要です")
                     };
-                    Console.WriteLine($"  {label}  {row.GetProperty("Problem")}");
+                    var detail = row.GetProperty("Problem").GetString();
+                    if (waiting > 0 && health.GetString() != "UpToDate")
+                        detail ??= L.F($"{waiting} 件のファイルのコピーを保留しています。");
+                    Console.WriteLine($"  {label}  {detail}");
                 }
             }
         }
@@ -88,7 +93,7 @@ try
 }
 catch (Exception error)
 {
-    if (json) Console.WriteLine(JsonSerializer.Serialize(new { error = error.Message }));
-    else Console.Error.WriteLine(error.Message);
+    if (json) Console.WriteLine(JsonSerializer.Serialize(new { error = CopyError.Describe(error) }));
+    else Console.Error.WriteLine(CopyError.Describe(error));
     return 1;
 }

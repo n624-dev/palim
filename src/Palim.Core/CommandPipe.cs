@@ -77,7 +77,7 @@ public sealed class CommandPipe : IAsyncDisposable
                     var command = JsonSerializer.Deserialize<BackupCommand>(line) ?? throw new JsonException();
                     reply = new(await handle(command), null);
                 }
-                catch (Exception error) { reply = new(null, error.Message); }
+                catch (Exception error) { reply = new(null, CopyError.Describe(error)); }
                 using var response = CancellationTokenSource.CreateLinkedTokenSource(token);
                 response.CancelAfter(TimeSpan.FromSeconds(10));
                 await writer.WriteLineAsync(JsonSerializer.Serialize(reply).AsMemory(), response.Token);

@@ -85,7 +85,8 @@ public sealed partial class BackupEngine
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
         {
-            Log(L.F($"履歴を記録できませんでした: {entry.RelativePath} ({error.Message})"));
+            LogError(error);
+            Log(L.F($"履歴を記録できませんでした: {entry.RelativePath} ({CopyError.Describe(error, entry.RelativePath, CopyLocation.Local)})"));
         }
     }
 }

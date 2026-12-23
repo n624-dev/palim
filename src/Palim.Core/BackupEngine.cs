@@ -53,9 +53,11 @@ public sealed partial class BackupEngine : IDisposable
             {
                 try { PathSafety.Resolve(profile.SourceDirectory, relative); }
                 catch (Exception error) when (held.Record(relative, error)) { }
+                catch (Exception error) { CopyError.At(error, relative, CopyLocation.Source); throw; }
                 if (offline) continue;
                 try { PathSafety.Resolve(profile.BackupDirectory, relative); }
                 catch (Exception error) when (held.Record(relative, error)) { }
+                catch (Exception error) { CopyError.At(error, relative, CopyLocation.Destination); throw; }
             }
             state.PendingFiles = held.Files;
             foreach (var record in state.Files.Values)
@@ -318,7 +320,7 @@ public sealed partial class BackupEngine : IDisposable
                 if (file.Hash != existing)
                 {
                     Progress?.Invoke(new CopyProgress(copied, pending, file.RelativePath));
-                    var stage = NewRecoveryFolder("copy-stage");
+                    var stage = NewRecoveryFolder("copy-stage", file.RelativePath);
                     record = new FileRecord { BackupHash = file.Hash, Length = file.Length };
                     if (FileInventory.TryCapture(profile.SourceDirectory, file.RelativePath, stage, file.Hash, held) == null)
                     {
@@ -512,7 +514,8 @@ public sealed partial class BackupEngine : IDisposable
                 // Applied can still be zero after a partial overwrite. Only discard a
                 // pending attempt when we know no source file could have changed.
                 if (!writeStarted) ClearPendingRestore(pending);
-                receipt.Error = error.Message;
+                LogError(error);
+                receipt.Error = CopyError.Describe(error, location: CopyLocation.Local);
                 JsonFiles.Write(receiptPath, receipt);
                 if (!writeStarted) throw;
                 state.Notice = L.F($"復元が途中で停止しました。復元前のデータ: {originals}");
@@ -635,13 +638,15 @@ public sealed partial class BackupEngine : IDisposable
     private void ValidateRoots(bool requireInitialized, bool local = false)
     {
         PathSafety.Validate(profile, local);
-        if (!Directory.Exists(profile.SourceDirectory)) throw new SafetyException(L.T("作業元が見つかりません。削除とは扱いません。"));
+        if (!Directory.Exists(profile.SourceDirectory)) throw new SafetyException(L.T("コピー元のフォルダーが見つかりません。移動や削除をしていないか確認してください。"));
         if (!requireInitialized) return;
         if (!state.Initialized) throw new SafetyException(L.T("初回退避とコピーを先に実行してください。"));
         if (PathSafety.DirectoryIdentity(profile.SourceDirectory) != state.SourceIdentity)
             throw new SafetyException(L.T("作業元のフォルダーが入れ替わっています。自動処理を中止します。"));
         if (local) return;
-        if (!Directory.Exists(profile.BackupDirectory) || PathSafety.DirectoryIdentity(profile.BackupDirectory) != state.BackupIdentity)
+        if (!Directory.Exists(profile.BackupDirectory))
+            throw new SafetyException(L.T("コピー先が見つかりません。ドライブの接続を確認してください。"));
+        if (PathSafety.DirectoryIdentity(profile.BackupDirectory) != state.BackupIdentity)
             throw new SafetyException(L.T("コピー先が消失・入れ替わっています。自動作成や上書きを行いません。"));
         var marker = Path.Combine(profile.BackupDirectory, PathSafety.MarkerName);
         PathSafety.EnsureNoLinks(marker);
@@ -677,10 +682,14 @@ public sealed partial class BackupEngine : IDisposable
     {
         foreach (var relative in inventory.Directories)
         {
-            var path = PathSafety.Resolve(profile.BackupDirectory, relative);
-            if (TypeConflict(path, directory: true))
-                held.Add(relative, L.T("コピー先でファイルとフォルダーの名前が競合しています。"));
-            else Directory.CreateDirectory(path);
+            try
+            {
+                var path = PathSafety.Resolve(profile.BackupDirectory, relative);
+                if (TypeConflict(path, directory: true))
+                    held.Add(relative, L.T("コピー先でファイルとフォルダーの名前が競合しています。"));
+                else Directory.CreateDirectory(path);
+            }
+            catch (Exception error) { CopyError.At(error, relative, CopyLocation.Destination); throw; }
         }
     }
 
@@ -703,6 +712,7 @@ public sealed partial class BackupEngine : IDisposable
             hash = null;
             return false;
         }
+        catch (Exception error) { CopyError.At(error, relative, CopyLocation.Destination); throw; }
     }
 
     private string? CheckNewDestination(SnapshotFile file, PendingSet held)
@@ -736,20 +746,28 @@ public sealed partial class BackupEngine : IDisposable
         if (state.Mode != BackupMode.Restoring) throw new SafetyException(L.T("復元モードを開始してください。"));
     }
 
-    private string NewRecoveryFolder(string purpose)
+    private string NewRecoveryFolder(string purpose, string? relative = null)
     {
-        PathSafety.EnsureNoLinks(profile.RecoveryDirectory);
-        var folder = Path.Combine(profile.RecoveryDirectory, purpose + "-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(folder);
-        return folder;
+        try
+        {
+            PathSafety.EnsureNoLinks(profile.RecoveryDirectory);
+            var folder = Path.Combine(profile.RecoveryDirectory, purpose + "-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            return folder;
+        }
+        catch (Exception error) { CopyError.At(error, relative ?? L.T("このPC"), CopyLocation.Local); throw; }
     }
 
     private bool WriteVerified(string stagedFile, string destinationRoot, string? expectedHash, string newHash,
         string purpose, string relative, out string? previous, PendingSet? held = null, FileRecord? copied = null,
         Action<string, string?>? beforePublish = null, Action? writing = null)
     {
-        using var input = FileInventory.OpenStable(stagedFile);
-        return WriteVerified(input, destinationRoot, expectedHash, newHash, purpose, relative, out previous, held, copied, beforePublish, writing);
+        try
+        {
+            using var input = FileInventory.OpenStable(stagedFile);
+            return WriteVerified(input, destinationRoot, expectedHash, newHash, purpose, relative, out previous, held, copied, beforePublish, writing);
+        }
+        catch (Exception error) { CopyError.At(error, relative, destinationRoot == profile.BackupDirectory ? CopyLocation.Destination : CopyLocation.Source); throw; }
     }
 
     internal bool WriteVerified(Stream input, string destinationRoot, string? expectedHash, string newHash,
@@ -779,15 +797,17 @@ public sealed partial class BackupEngine : IDisposable
         using var output = stream;
         var actual = FileInventory.Hash(output);
         if (actual != expectedHash) throw new SafetyException(L.F($"確認後にコピー先が変更されました。上書きしません: {relative}"));
-        previous = PathSafety.Resolve(NewRecoveryFolder(purpose), relative);
-        Directory.CreateDirectory(Path.GetDirectoryName(previous)!);
+        try
         {
+            previous = PathSafety.Resolve(NewRecoveryFolder(purpose, relative), relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(previous)!);
             using var rollback = new FileStream(previous, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
             output.CopyTo(rollback);
             rollback.Flush(true);
             if (FileInventory.Hash(rollback) != expectedHash) throw new SafetyException(L.T("上書き前の退避データが一致しません。"));
             output.Position = 0;
         }
+        catch (Exception error) { CopyError.At(error, relative, CopyLocation.Local); throw; }
         try
         {
             writing?.Invoke();
@@ -811,8 +831,12 @@ public sealed partial class BackupEngine : IDisposable
 
     private void Save()
     {
-        PathSafety.EnsureSingleLinkForWrite(statePath);
-        JsonFiles.Write(statePath, state);
+        try
+        {
+            PathSafety.EnsureSingleLinkForWrite(statePath);
+            JsonFiles.Write(statePath, state);
+        }
+        catch (Exception error) { CopyError.At(error, L.T("このPC"), CopyLocation.Local); throw; }
         UpdateStatus();
     }
 
@@ -825,11 +849,24 @@ public sealed partial class BackupEngine : IDisposable
         LastSuccessfulScanUtc = state.LastSuccessfulScanUtc
     });
 
-    private void Log(string message)
+    internal void LogError(Exception error)
+    {
+        // Reporting a failed scan must not stop retries if the log drive is full too.
+        try { AppendLog(error.Message); }
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { }
+    }
+
+    private void AppendLog(string message)
     {
         var log = Path.Combine(profile.StateDirectory, "activity.log");
         PathSafety.EnsureSingleLinkForWrite(log);
         File.AppendAllText(log, $"{DateTimeOffset.Now:O} {message}{Environment.NewLine}");
+    }
+
+    private void Log(string message)
+    {
+        try { AppendLog(message); }
+        catch (Exception error) { CopyError.At(error, L.T("このPC"), CopyLocation.Local); throw; }
         Message?.Invoke(message);
     }
 

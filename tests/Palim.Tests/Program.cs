@@ -8,6 +8,123 @@ Directory.CreateDirectory(root);
 var failures = new List<string>();
 var tests = new (string Name, Func<Task> Run)[]
 {
+    ("In-use warning defaults on upgrade and persists all six choices", () =>
+    {
+        var app = Directory.CreateDirectory(Path.Combine(root, "warning")).FullName;
+        File.WriteAllText(Path.Combine(app, "folders.json"), """{"SchemaVersion":1}""");
+        var catalog = new FolderCatalog(app);
+        Equal(InUseWarning.TwentyFourHours, catalog.InUseWarning);
+        foreach (var warning in Enum.GetValues<InUseWarning>())
+        {
+            catalog.InUseWarning = warning;
+            Equal(warning, new FolderCatalog(app).InUseWarning);
+        }
+        ThrowsSync(() => catalog.InUseWarning = (InUseWarning)999);
+        return Task.CompletedTask;
+    }),
+    ("Pending deadlines and fast retries use each file's original age", () =>
+    {
+        var start = DateTimeOffset.UtcNow;
+        var file = new PendingFile("x", "File in use.", start);
+        foreach (var (warning, hours) in new[] { (InUseWarning.OneHour, 1), (InUseWarning.EightHours, 8),
+            (InUseWarning.TwentyFourHours, 24), (InUseWarning.ThreeDays, 72) })
+        {
+            False(file.NeedsAttention(warning, start.AddHours(hours).AddTicks(-1)));
+            True(file.NeedsAttention(warning, start.AddHours(hours)));
+        }
+        True(file.NeedsAttention(InUseWarning.Immediately, start));
+        False(file.NeedsAttention(InUseWarning.Never, start.AddYears(1)));
+        var denied = new PendingFile("y", "アクセスが拒否されました。", start);
+        foreach (var warning in Enum.GetValues<InUseWarning>())
+        {
+            False(denied.NeedsAttention(warning, start.AddMinutes(15).AddTicks(-1)));
+            True(denied.NeedsAttention(warning, start.AddMinutes(15)));
+            True(new PendingFile("z", "conflict", start).NeedsAttention(warning, start));
+        }
+        Equal(300, BackupWorker.RetrySeconds(300, [], start));
+        Equal(15, BackupWorker.RetrySeconds(300, [file], start.AddSeconds(299)));
+        Equal(300, BackupWorker.RetrySeconds(300, [file], start.AddMinutes(5)));
+        Equal(15, BackupWorker.RetrySeconds(300, [file, denied with { SinceUtc = start.AddMinutes(4) }], start.AddMinutes(5)));
+        Equal(3, BackupWorker.RetrySeconds(3, [file], start));
+        return Task.CompletedTask;
+    }),
+    ("Copy errors use native and HRESULT codes, relative paths and a diagnostic fallback", () =>
+    {
+        var path = Path.Combine("nested", "item");
+        foreach (var code in new[] { 32, 33, 5, 39, 112, 2, 3, 53, 1231, 1326, 206, 223, 19, 1117, 362, 225, 226 })
+        {
+            var text = CopyError.Describe(new IOException("raw", unchecked((int)0x80070000) | code), path);
+            Equal(text, CopyError.Describe(new System.ComponentModel.Win32Exception(code, "raw"), path));
+            False(text.Contains("raw"));
+            if (code is 32 or 33 or 5 or 206 or 223 or 1117 or 362 or 225 or 226) True(text.Contains(path));
+        }
+        Equal("localized", CopyError.Describe(new SafetyException("localized")));
+        Equal(L.F($"{path} をコピーできませんでした。") + Environment.NewLine + "raw (0x81230005)",
+            CopyError.Describe(new IOException("raw", unchecked((int)0x81230005)), path));
+        Equal(L.T("コピー元のフォルダーが見つかりません。移動や削除をしていないか確認してください。"),
+            CopyError.Describe(new DirectoryNotFoundException(), location: CopyLocation.Source));
+        var held = new PendingSet([]);
+        True(held.Record(path, new UnauthorizedAccessException("raw")));
+        Equal(PendingCause.AccessDenied, held.Files.Single().Cause);
+        Equal(L.F($"{path} へのアクセスが拒否されました。権限を確認してください。"), held.Files.Single().Reason);
+        return Task.CompletedTask;
+    }),
+    ("Load and nested scan errors use the same localized descriptions", async () =>
+    {
+        using var f = new Fixture(root);
+        f.Configure(new FileFilter { UseGitIgnore = true });
+        var catalog = new FolderCatalog(Path.Combine(f.Root, "app"));
+        await using var blocked = new FolderSession(catalog, f.Profile);
+        Equal(CopyError.Describe(new System.ComponentModel.Win32Exception(32), location: CopyLocation.Local), blocked.LoadError);
+        Equal(blocked.LoadError, blocked.Problem);
+        var relative = Path.Combine("nested", ".gitignore");
+        f.Write(relative, "x");
+        using var locked = File.Open(f.Source(relative), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        try { await f.Engine.InitializeAsync(); throw new Exception("Expected a failed scan"); }
+        catch (IOException error)
+        {
+            Equal(L.F($"{relative} は別のアプリが使用中です。閉じるとコピーします。"), CopyError.Describe(error));
+        }
+        Equal(L.T("このPCの空き容量が足りません。"), CopyError.Describe(new System.ComponentModel.Win32Exception(112), location: CopyLocation.Local));
+    }),
+    ("Worker retries temporary space and network failures without a notification", async () =>
+    {
+        async Task Recover(int code, CopyLocation location, string expected)
+        {
+            using var f = new Fixture(root);
+            await f.Engine.InitializeAsync();
+            var relative = Path.Combine("nested", "item");
+            f.Write(relative, "new");
+            var fail = true;
+            f.Engine.Progress += progress =>
+            {
+                if (!fail || progress?.CurrentFile != relative) return;
+                fail = false;
+                var error = new System.ComponentModel.Win32Exception(code, "raw diagnostic");
+                CopyError.At(error, relative, location);
+                throw error;
+            };
+            await using var worker = new BackupWorker(f.Engine);
+            var failed = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var synced = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            worker.StatusChanged += () =>
+            {
+                if (worker.LastError != null) failed.TrySetResult(worker.LastError);
+                if (worker.HasSynced) synced.TrySetResult();
+            };
+            await worker.StartAsync();
+            Equal(expected, await failed.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+            True(File.ReadAllText(Path.Combine(f.Profile.StateDirectory, "activity.log")).Contains("raw diagnostic"));
+            False(File.Exists(f.Backup(relative)));
+            await synced.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            True(worker.LastError == null);
+            Equal("new", f.ReadBackup(relative));
+        }
+        await Task.WhenAll(
+            Recover(112, CopyLocation.Destination, L.T("コピー先の空き容量が足りません。空きができると再開します。")),
+            Recover(39, CopyLocation.Local, L.T("このPCの空き容量が足りません。空きができると再開します。")),
+            Recover(53, CopyLocation.Destination, L.T("ネットワークに接続できません。つながると再開します。")));
+    }),
     ("App startup waits for the standalone command before opening folders", async () =>
     {
         var (catalog, source, backup, _) = TakeoverFolders(root);
@@ -814,7 +931,8 @@ var tests = new (string Name, Func<Task> Run)[]
         {
             Equal(1, (await fixture.Engine.SyncAsync()).Copied);
             Equal("old", fixture.ReadBackup("item.txt"));
-            Equal(L.T("アクセスが拒否されました。"), fixture.Engine.PendingFiles.Single().Reason);
+            var pending = fixture.Engine.PendingFiles.Single();
+            Equal(L.F($"{pending.RelativePath} へのアクセスが拒否されました。権限を確認してください。"), pending.Reason);
         }
         finally { File.SetAttributes(path, attributes); }
         Equal(1, (await fixture.Engine.SyncAsync()).Copied);
@@ -963,7 +1081,9 @@ var tests = new (string Name, Func<Task> Run)[]
         await fixture.Engine.InitializeAsync();
         fixture.Engine.Dispose();
         var catalog = new FolderCatalog(Path.Combine(fixture.Root, "app"));
-        await using var session = new FolderSession(catalog, fixture.Profile with { ScanIntervalSeconds = 300 });
+        var profile = fixture.Profile with { ScanIntervalSeconds = 300 };
+        catalog.Add(profile);
+        await using var session = new FolderSession(catalog, profile);
         fixture.Write("item.txt", "new");
         using (File.Open(fixture.Backup("item.txt"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
         {
@@ -973,7 +1093,14 @@ var tests = new (string Name, Func<Task> Run)[]
             // The scan is recorded a moment before the session stops reporting that it is copying.
             for (var i = 0; i < 100 && session.Health == FolderHealth.Copying; i++) await Task.Delay(100);
             Equal(1, session.PendingCount);
+            Equal(FolderHealth.UpToDate, session.Health);
+            True(session.Problem == null);
+            var row = (await new BackupCommand("status").RunAsync(catalog, [session]))[0];
+            Equal(1, row.GetProperty("PendingCount").GetInt32());
+            Equal("UpToDate", row.GetProperty("Health").GetString());
+            catalog.InUseWarning = InUseWarning.Immediately;
             Equal(FolderHealth.NeedsAttention, session.Health);
+            True(session.Problem != null);
         }
         for (var i = 0; i < 250 && session.Health != FolderHealth.UpToDate; i++) await Task.Delay(100);
         Equal(FolderHealth.UpToDate, session.Health);

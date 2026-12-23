@@ -58,7 +58,34 @@ public sealed class BackupState
 
 public sealed record PendingRestore(string PlanId, string ReceiptPath, int Applied, int Total);
 
-public sealed record PendingFile(string RelativePath, string Reason, DateTimeOffset SinceUtc);
+public enum PendingCause { Other, InUse, AccessDenied }
+
+public sealed record PendingFile(string RelativePath, string Reason, DateTimeOffset SinceUtc)
+{
+    // Before Cause was persisted, only these localized reasons identified transient holds.
+    public PendingCause Cause { get; init; } = Reason switch
+    {
+        "ファイルが使用中です。" or "File in use." => PendingCause.InUse,
+        "アクセスが拒否されました。" or "Access denied." => PendingCause.AccessDenied,
+        _ => PendingCause.Other
+    };
+
+    internal bool NeedsAttention(InUseWarning warning, DateTimeOffset now)
+    {
+        var age = now - SinceUtc;
+        if (Cause == PendingCause.AccessDenied) return age >= TimeSpan.FromMinutes(15);
+        if (Cause != PendingCause.InUse) return true;
+        return warning switch
+        {
+            InUseWarning.Immediately => true,
+            InUseWarning.OneHour => age >= TimeSpan.FromHours(1),
+            InUseWarning.EightHours => age >= TimeSpan.FromHours(8),
+            InUseWarning.ThreeDays => age >= TimeSpan.FromDays(3),
+            InUseWarning.Never => false,
+            _ => age >= TimeSpan.FromHours(24)
+        };
+    }
+}
 public sealed record BackupStatus(bool Initialized, BackupMode Mode, int TrackedFiles,
     int RetainedDeleted, DateTimeOffset? LastScanUtc, string? Notice)
 {

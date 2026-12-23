@@ -1,7 +1,10 @@
 namespace Palim.Core;
 
+public enum InUseWarning { Immediately, OneHour, EightHours, TwentyFourHours, ThreeDays, Never }
+
 public sealed record CatalogData
 {
+    public InUseWarning InUseWarning { get; init; } = InUseWarning.TwentyFourHours;
     public RetentionSettings? Retention { get; init; }
     public McpPermission McpPermission { get; init; }
     public int SchemaVersion { get; init; } = 1;
@@ -22,6 +25,18 @@ public sealed partial class FolderCatalog
     public RetentionSettings Retention => data.Retention!;
     public string AppDirectory { get; }
     public IReadOnlyList<BackupProfile> Folders => data.Folders;
+
+    public InUseWarning InUseWarning
+    {
+        get => data.InUseWarning;
+        set
+        {
+            if (!Enum.IsDefined(value)) throw new ArgumentOutOfRangeException(nameof(value));
+            var updated = data with { InUseWarning = value };
+            Save(updated);
+            data = updated;
+        }
+    }
 
     public MassChangeSensitivity MassChangeSensitivity
     {
@@ -198,7 +213,7 @@ public sealed partial class FolderSession : IAsyncDisposable
             worker.StatusChanged += () => Changed?.Invoke();
             LoadError = null;
         }
-        catch (Exception error) { engine = null; worker = null; LoadError = error.Message; }
+        catch (Exception error) { engine = null; worker = null; LoadError = CopyError.Describe(error, location: CopyLocation.Local); }
     }
 
     private void Forward(string message) => Message?.Invoke($"{Name}: {message}");
@@ -215,15 +230,24 @@ public sealed partial class FolderSession : IAsyncDisposable
             if (status.Mode == BackupMode.Restoring) return FolderHealth.Restoring;
             if (status.MassChange != null) return FolderHealth.NeedsAttention;
             if (!worker.IsRunning) return FolderHealth.Paused;
-            if (status.PendingCount > 0) return FolderHealth.NeedsAttention;
+            if (NeedsAttention(status.PendingFiles)) return FolderHealth.NeedsAttention;
             // Not "up to date" until the first comparison since starting has finished.
             return worker.HasSynced ? FolderHealth.UpToDate : FolderHealth.Copying;
         }
     }
 
+    private bool NeedsAttention(IReadOnlyList<PendingFile> files)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var warning = catalog.InUseWarning;
+        return files.Any(file => file.NeedsAttention(warning, now));
+    }
+
+    public static string WaitingText(int count) => L.F($"最新です ・ 使用中の{count}件は閉じたあとコピーします");
+
     public string? Problem => LoadError ?? (engine?.Status.Mode == BackupMode.NeedsReview
         ? L.T("コピー先がほかで変更されたため、上書きを止めています。")
-        : MassChange?.Problem ?? worker?.LastError ?? (PendingCount > 0 ? L.F($"{PendingCount} 件のファイルのコピーを保留しています。") : null));
+        : MassChange?.Problem ?? worker?.LastError ?? (NeedsAttention(PendingFiles) ? L.F($"{PendingCount} 件のファイルのコピーを保留しています。") : null));
 
     public async Task ApproveMassChange(CancellationToken token = default)
     {

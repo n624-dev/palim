@@ -77,7 +77,7 @@ public sealed class McpServer(Func<BackupCommand, Task<JsonElement>> send)
                         var value = await send(new BackupCommand(name, folder, version, yes, Mcp: true));
                         return Result(Content(value.GetRawText(), false));
                     }
-                    catch (Exception error) { return Result(Content(error.Message, true)); }
+                    catch (Exception error) { return Result(Content(CopyError.Describe(error), true)); }
                 default: return Error(-32601, L.T("コマンドが不正です。"));
             }
         }
@@ -85,7 +85,7 @@ public sealed class McpServer(Func<BackupCommand, Task<JsonElement>> send)
         {
             return Error(-32602, L.T("コマンドが不正です。"));
         }
-        catch (Exception error) { return Error(-32603, error.Message); }
+        catch (Exception error) { return Error(-32603, CopyError.Describe(error)); }
     }
 
     private static object Content(string text, bool isError) => new { content = new[] { new { type = "text", text } }, isError };

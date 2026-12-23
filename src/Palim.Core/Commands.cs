@@ -93,7 +93,7 @@ public sealed record BackupCommand(string Name, string? Folder = null, string? V
             if (session.LoadError != null) throw new SafetyException(session.LoadError);
             if (Name == "status")
             {
-                rows.Add(new { profile.Id, profile.SourceDirectory, profile.BackupDirectory, session.Health, session.Status, session.Problem });
+                rows.Add(new { profile.Id, profile.SourceDirectory, profile.BackupDirectory, session.Health, session.PendingCount, session.Status, session.Problem });
                 continue;
             }
             var result = await ExecuteAsync(session, local != null);
@@ -139,7 +139,8 @@ public sealed record BackupCommand(string Name, string? Folder = null, string? V
                 try { await engine.CompleteRestoreAsync(); }
                 catch (Exception error)
                 {
-                    receipt.Warning = L.F($"復元を適用しましたが、復元モードを終了できませんでした: {error.Message}");
+                    engine.LogError(error);
+                    receipt.Warning = L.F($"復元を適用しましたが、復元モードを終了できませんでした: {CopyError.Describe(error)}");
                 }
                 return receipt;
             default: throw new SafetyException(L.T("コマンドが不正です。"));
