@@ -1606,6 +1606,7 @@ var tests = new (string Name, Func<Task> Run)[]
         fixture.Write(name, "first");
         await fixture.Engine.InitializeAsync();
         await fixture.Engine.ResumeAsync();
+        await Task.Delay(200); // Until the file times can tell a later edit apart.
         await fixture.Engine.SyncAsync();
         var path = Path.Combine(fixture.Profile.StateDirectory, "state.json");
         var record = JsonFiles.Read<BackupState>(path).Files[name];
@@ -1649,6 +1650,39 @@ var tests = new (string Name, Func<Task> Run)[]
         await fixture.Engine.ResumeAsync();
         Equal(1, (await fixture.Engine.SyncAsync()).Copied);
         Equal("changed", fixture.ReadBackup(name));
+    }),
+    ("An edit right after a scan is not missed when the file times stay the same", async () =>
+    {
+        var now = DateTime.UtcNow;
+        FileStamp At(double milliseconds) => new FileStamp(1, now) { ChangeTime = now.AddMilliseconds(-milliseconds).ToFileTimeUtc(), FileId = "1" }.Settled(now);
+        False(At(0).Matches(At(0)));
+        False(At(16).Matches(At(16)));
+        False(At(-5000).Matches(At(-5000)));
+        True(At(1000).Matches(At(1000)));
+
+        using var fixture = new Fixture(root);
+        const string name = "sample.txt";
+        fixture.Write(name, "000");
+        await fixture.Engine.InitializeAsync();
+        await fixture.Engine.ResumeAsync();
+        FileStamp Stamp()
+        {
+            using var input = File.OpenRead(fixture.Source(name));
+            return FileStamp.Read(input);
+        }
+        var same = 0;
+        for (var i = 1; i <= 60; i++)
+        {
+            fixture.Write(name, $"{i:000}");
+            var before = Stamp();
+            await fixture.Engine.SyncAsync();
+            fixture.Write(name, $"{i + 500:000}");
+            File.SetLastWriteTimeUtc(fixture.Source(name), before.LastWriteUtc);
+            if (Stamp().Matches(before)) same++;
+            await fixture.Engine.SyncAsync();
+            Equal($"{i + 500:000}", fixture.ReadBackup(name));
+        }
+        Console.WriteLine($"     The file times stayed the same in {same} of 60 edits.");
     }),
     ("State without file stamps loads and rebuilds metadata from content", async () =>
     {

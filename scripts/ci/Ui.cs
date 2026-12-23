@@ -228,13 +228,14 @@ partial class Smoke
         {
             GetWindowThreadProcessId(GetForegroundWindow(), out var pid);
             if (pid == resident!.Id) return;
+            var front = Process.GetProcesses().FirstOrDefault(p => p.Id == pid)?.ProcessName; // It may have ended already.
             foreach (var setup in Process.GetProcessesByName("WWAHost").Concat(Process.GetProcessesByName("UserOOBEBroker")))
             {
                 Log("Closing " + setup.ProcessName);
                 try { setup.Kill(); } catch (Exception error) { Log(error.Message); }
             }
             // The Start menu opens after them.
-            if (Process.GetProcessById(pid).ProcessName is "SearchHost" or "StartMenuExperienceHost")
+            if (front is "SearchHost" or "StartMenuExperienceHost")
                 System.Windows.Forms.SendKeys.SendWait("{ESC}");
             SetForegroundWindow(window);
         }

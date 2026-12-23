@@ -11,6 +11,13 @@ public sealed partial record FileStamp
     // Missing metadata (old states or unsupported filesystems) cannot prove a cache hit.
     internal bool Matches(FileStamp? previous) => ChangeTime is > 0 && FileId != null && this == previous;
 
+    // File times move in steps of up to 16 ms, so another edit within the same step would look unchanged.
+    // Call this after reading the content and before closing the file. A fresh stamp then only costs one more read.
+    internal FileStamp Settled() => Settled(DateTime.UtcNow);
+
+    internal FileStamp Settled(DateTime now) =>
+        ChangeTime is > 0 and var time && now.ToFileTimeUtc() - time < TimeSpan.FromMilliseconds(100).Ticks ? this with { ChangeTime = null } : this;
+
     internal static FileStamp Read(FileStream input)
     {
         var handle = input.SafeFileHandle;

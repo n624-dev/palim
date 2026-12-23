@@ -868,8 +868,9 @@ public sealed partial class BackupEngine : IDisposable
             input.CopyTo(output);
             output.SetLength(input.Length);
             output.Flush(true);
-            if (copied != null) copied.DestinationStamp = FileStamp.Read(output);
+            var stamp = FileStamp.Read(output);
             if (FileInventory.Hash(output) != newHash) throw new SafetyException(L.T("コピー後の照合に失敗しました。"));
+            if (copied != null) copied.DestinationStamp = stamp.Settled();
         }
         catch
         {

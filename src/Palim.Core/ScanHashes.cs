@@ -35,7 +35,7 @@ internal sealed class ScanHashes(Dictionary<string, FileRecord> records)
             return record.BackupHash;
 
         var hash = FileInventory.Hash(input);
-        sources.Add(relative, stamp);
+        sources.Add(relative, stamp.Settled());
         return hash;
     }
 
@@ -50,7 +50,7 @@ internal sealed class ScanHashes(Dictionary<string, FileRecord> records)
         var stamp = FileStamp.Read(input);
         if (record.BackupHash != null && stamp.Matches(record.DestinationStamp)) return record.BackupHash;
         var hash = FileInventory.Hash(input);
-        if (hash == record.BackupHash) record.DestinationStamp = stamp;
+        if (hash == record.BackupHash) record.DestinationStamp = stamp.Settled();
         return hash;
     }
 }
